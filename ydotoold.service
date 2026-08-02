@@ -1,0 +1,12 @@
+[Unit]
+Description=ydotool daemon (virtual keyboard used by VoxKey to type)
+Documentation=man:ydotoold(8)
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/ydotoold
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target

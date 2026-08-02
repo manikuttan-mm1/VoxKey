@@ -1,0 +1,19 @@
+[Unit]
+Description=VoxKey push-to-talk dictation daemon (local Whisper)
+Documentation=https://github.com/manikuttan-mm1/VoxKey
+# ydotoold owns the virtual keyboard that types the transcript. Without it
+# transcription still runs and nothing is typed, so this is Wants, not
+# Requires: a missing typing backend must not stop dictation from starting.
+Wants=ydotoold.service
+After=ydotoold.service
+
+[Service]
+Type=simple
+ExecStart=%h/.local/share/voxkey/venv/bin/python %h/.local/share/voxkey/ptt_server.py
+Restart=on-failure
+RestartSec=2
+# Keep the box responsive: inference may use all remaining cores briefly.
+Nice=5
+
+[Install]
+WantedBy=default.target

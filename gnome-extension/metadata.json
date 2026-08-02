@@ -1,0 +1,14 @@
+{
+  "uuid": "voxkey@local",
+  "name": "VoxKey Indicator",
+  "description": "Shows a microphone icon in the top bar while voxkey is dictating. Invisible when idle.",
+  "shell-version": [
+    "45",
+    "46",
+    "47",
+    "48",
+    "49",
+    "50"
+  ],
+  "version": 1
+}

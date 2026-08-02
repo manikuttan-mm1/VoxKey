@@ -1,0 +1,774 @@
+#!/usr/bin/env python3
+"""
+voxkey: local push-to-talk dictation with live typing, for GNOME Wayland.
+
+KEYS (hold, single keys - never chords; see the v1 postmortem below)
+  Right Ctrl            dictate; each phrase is typed into the focused
+                        window as soon as you pause. Clipboard untouched.
+  Right Ctrl + Shift    same, and the full transcript is copied to the
+                        clipboard as well (Shift may be tapped any time
+                        during the hold).
+  Right Alt             dictate, then on release send the whole transcript
+                        through the OPTIONAL cleanup CLI (cleanup.command,
+                        default Claude Haiku) for punctuation/grammar/jargon
+                        polish and type the result once. Slower (~5 s after
+                        release) but reads like written text. With no cleanup
+                        CLI installed this degrades to "buffer, tidy, type".
+
+SPOKEN COMMANDS (commands.py) fire only when a whole pause-delimited phrase
+matches exactly: "new line", "scratch that", "send it", "period", ...
+
+VOCABULARY BOOST: ~/.config/voxkey/vocabulary.txt is fed to Whisper as
+hotwords and to the cleanup pass as preferred spellings, so project jargon
+("Kubernetes", not "coober netties") survives transcription.
+
+ARCHITECTURE: a transparent input proxy, as keyd/kmonad do it. Every
+physical keyboard is EVIOCGRAB-bed permanently and re-emitted through one
+uinput clone, so the compositor sees exactly what this daemon forwards.
+Trigger keys are swallowed entirely and are non-printing, which is the whole
+point: v1 used a Super+Z chord and flooded the user's window with "zzzz..."
+twice, because the letter reached the compositor before the grab and again
+when the modifier was released first, leaving the letter physically held and
+autorepeating. A single non-printing key has neither failure mode.
+
+FAILSAFE: the kernel drops grabs and destroys the uinput device when this
+process's fds close, so a crash instantly restores normal keyboards; a
+watchdog force-exits if the forward loop ever stalls.
+
+CONFIG: ~/.config/voxkey/config.yaml, written with comments on first run.
+Every setting also has a VOXKEY_* env override (see config.ENV); env wins.
+VOXKEY_ONLY_NAME restricts which keyboards are grabbed, for testing.
+"""
+
+import array
+import fcntl
+import glob
+import os
+import queue
+import select
+import shlex
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import threading
+import time
+
+import commands as cmds
+import config
+from streaming import LocalAgreement
+
+CFG = config.load()
+config.write_template()
+
+MODEL_NAME = CFG["model"]
+RUN_DIR = os.environ.get("XDG_RUNTIME_DIR", "/tmp")
+SOCKET_PATH = os.path.join(RUN_DIR, "voxkey.sock")
+VOCAB_FILE = os.path.expanduser("~/.config/voxkey/vocabulary.txt")
+
+KEY_LIVE = CFG.key_code("hotkey")
+KEY_CLEAN = CFG.key_code("cleanup_hotkey")
+SHIFT_CODES = (42, 54)
+CLEANUP_CMD = CFG["cleanup.command"]
+CLEANUP_MODEL = CFG["cleanup.model"]
+CLEANUP_TIMEOUT = CFG["cleanup.timeout_s"]
+LOG_TRANSCRIPTS = CFG["log.transcripts"]
+
+RATE = 16000
+FRAME_SAMPLES = 480                       # 30 ms
+DIFF_THRESH = CFG["vad.threshold"]
+SILENCE_MS = CFG["vad.silence_ms"]
+MIN_SPEECH_MS = 250
+PRE_ROLL_FRAMES = 10                      # 300 ms before speech onset
+MAX_CHUNK_S = CFG["vad.max_phrase_s"]
+MAX_HOLD_S = 180
+BEEP = CFG["sounds"]
+VOLUME = CFG["volume"]
+KEY_DELAY = str(CFG["typing.key_delay_ms"])
+
+STREAM = CFG["streaming.enabled"]
+STREAM_AFTER_S = CFG["streaming.after_s"]
+STREAM_INTERVAL_S = CFG["streaming.interval_s"]
+STREAM_MODEL_NAME = CFG["streaming.model"]
+STREAM_THREADS = CFG["streaming.threads"]
+
+EV_SYN, EV_KEY, EV_MSC = 0, 1, 4
+EVIOCGRAB = 0x40044590
+EVIOCGBIT_EV_KEY = 0x80604521
+EVIOCGNAME = 0x81004506
+UI_SET_EVBIT, UI_SET_KEYBIT = 0x40045564, 0x40045565
+UI_DEV_SETUP, UI_DEV_CREATE = 0x405C5503, 0x5501
+INPUT_EVENT = struct.Struct("llHHi")
+CLONE_NAME = "voxkey virtual keyboard"
+SOUNDS = "/usr/share/sounds/freedesktop/stereo"
+
+log = lambda *a: print(*a, flush=True)
+
+STATE_FILE = os.path.join(RUN_DIR, "voxkey.state")
+
+
+def set_state(state: str) -> None:
+    """Publish what the daemon is doing for the GNOME extension to display.
+
+    Written atomically (write + rename) so the watcher can never read a
+    half-written value, and best-effort: a failure here must never disturb
+    dictation, which is the actual job.
+    """
+    try:
+        tmp = STATE_FILE + ".tmp"
+        with open(tmp, "w") as f:
+            f.write(state)
+        os.replace(tmp, STATE_FILE)
+    except OSError:
+        pass
+
+
+def load_vocabulary() -> list:
+    try:
+        with open(VOCAB_FILE) as f:
+            return [ln.strip() for ln in f
+                    if ln.strip() and not ln.startswith("#")]
+    except OSError:
+        return []
+
+
+def beep(name: str) -> None:
+    if not BEEP:
+        return
+    # Chosen by file size as a proxy for length: the per-phrase click fires
+    # constantly, so it must be the shortest sound available. NOTE
+    # dialog-error.oga is a ZERO-BYTE file in this theme, which would have
+    # made every error silent - hence the size check, not just exists().
+    path = os.path.join(SOUNDS, {
+        "start": "audio-volume-change.oga",
+        "phrase": "dialog-information.oga",
+        "stop": "message.oga",
+        "think": "message-new-instant.oga",
+        "done": "complete.oga",
+        "error": "dialog-warning.oga",
+    }.get(name, "bell.oga"))
+    if not os.path.exists(path) or os.path.getsize(path) == 0:
+        path = os.path.join(SOUNDS, "bell.oga")
+    if os.path.exists(path) and shutil.which("pw-play"):
+        subprocess.Popen(["pw-play", "--volume", str(VOLUME), path],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+# --------------------------------------------------------------------------
+# Transcription
+# --------------------------------------------------------------------------
+
+class Transcriber:
+    def __init__(self):
+        from faster_whisper import WhisperModel
+        self.vocab = load_vocabulary()
+        log(f"loading model {MODEL_NAME} "
+            f"({len(self.vocab)} vocabulary terms) ...")
+        self.model = WhisperModel(
+            MODEL_NAME, device="cpu", compute_type="int8",
+            cpu_threads=max(1, (os.cpu_count() or 4) - 2))
+        self.hotwords = ", ".join(self.vocab) if self.vocab else None
+        self.lock = threading.Lock()
+        self.stream_lock = threading.Lock()
+        self._stream_model = None
+        log("model loaded")
+
+    def stream_model(self):
+        """Small fast model for interim hypotheses; loaded on first long
+        phrase so short-dictation sessions never pay for it."""
+        with self.stream_lock:
+            if self._stream_model is None:
+                from faster_whisper import WhisperModel
+                t0 = time.time()
+                # Deliberately few threads: interim passes must never
+                # starve the final transcription (observed: 1.5s -> 6.3s
+                # when both grabbed 6 of 8 cores).
+                self._stream_model = WhisperModel(
+                    STREAM_MODEL_NAME, device="cpu", compute_type="int8",
+                    cpu_threads=STREAM_THREADS)
+                log(f"stream model {STREAM_MODEL_NAME} ready "
+                    f"in {time.time()-t0:.0f}s")
+            return self._stream_model
+
+    def interim(self, pcm: array.array) -> str:
+        """One streaming hypothesis: fast model, greedy, no VAD trimming."""
+        import numpy as np
+        audio = np.asarray(pcm, dtype=np.float32) / 32768.0
+        model = self.stream_model()
+        segments, _ = model.transcribe(
+            audio, beam_size=1, vad_filter=False,
+            condition_on_previous_text=False)
+        return " ".join(s.text.strip() for s in segments).strip()
+
+    def _run(self, audio) -> str:
+        with self.lock:
+            segments, _ = self.model.transcribe(
+                audio, beam_size=2, vad_filter=True,
+                condition_on_previous_text=False,
+                hotwords=self.hotwords)
+            return " ".join(s.text.strip() for s in segments).strip()
+
+    def from_wav(self, path: str) -> str:
+        return self._run(path)
+
+    def from_pcm(self, pcm: array.array) -> str:
+        import numpy as np
+        return self._run(np.asarray(pcm, dtype=np.float32) / 32768.0)
+
+
+def cleanup_argv() -> list:
+    """Split cleanup.command and substitute {model}. Any CLI that takes a
+    prompt as its last argument and prints the result works here; the prompt
+    itself is deliberately vendor-neutral."""
+    try:
+        return [a.format(model=CLEANUP_MODEL) for a in shlex.split(CLEANUP_CMD)]
+    except (ValueError, KeyError, IndexError) as exc:
+        log(f"cleanup.command unparseable ({type(exc).__name__}); "
+            "cleanup disabled")
+        return []
+
+
+def ai_cleanup(text: str, vocab: list) -> str:
+    """Polish a transcript with an external LLM CLI. Returns the input on any
+    failure - losing the user's words to a flaky subprocess is never
+    acceptable - so a missing binary just means no polish."""
+    argv = cleanup_argv()
+    if not text or not argv or not shutil.which(argv[0]):
+        return text
+    terms = ", ".join(vocab[:60])
+    prompt = (
+        "Clean up this dictated text. Fix punctuation, capitalisation and "
+        "obvious speech-to-text errors. Remove filler words. Do NOT reword, "
+        "summarise, answer, or add anything. Output ONLY the corrected text.\n"
+        f"Preferred spellings for domain terms: {terms}\n\n"
+        f"Text: {text}"
+    )
+    try:
+        r = subprocess.run(
+            argv + [prompt],
+            capture_output=True, text=True, timeout=CLEANUP_TIMEOUT)
+        out = r.stdout.strip()
+        # Guard against a chatty model: a wild length change means it did
+        # something other than clean up, so keep the original.
+        if r.returncode == 0 and out and 0.4 <= len(out) / len(text) <= 2.5:
+            return out
+        log(f"cleanup rejected (rc={r.returncode}, "
+            f"{len(text)} -> {len(out)} chars)")
+    except subprocess.TimeoutExpired:
+        log("cleanup timed out")
+    except Exception as exc:                                  # noqa: BLE001
+        log(f"cleanup failed: {type(exc).__name__}")
+    return text
+
+
+# --------------------------------------------------------------------------
+# Output
+# --------------------------------------------------------------------------
+
+def ydotool(*args: str) -> bool:
+    r = subprocess.run(["ydotool", *args], check=False,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return r.returncode == 0
+
+
+def _read_state() -> str:
+    try:
+        with open(STATE_FILE) as f:
+            return f.read().strip()
+    except OSError:
+        return "idle"
+
+
+def type_out(text: str) -> None:
+    """Type text, and if the backend fails, make sure the words survive.
+
+    ydotool is a daemon over a socket: it can fail transiently (restart,
+    permissions) and silently. One retry catches the transient case; the
+    clipboard catches the rest, because losing what someone dictated is the
+    one outcome this tool must never produce.
+    """
+    if not text:
+        return
+    if ydotool("type", "--key-delay", KEY_DELAY, "--", text):
+        return
+    time.sleep(0.15)
+    if ydotool("type", "--key-delay", KEY_DELAY, "--", text):
+        log("typing succeeded on retry")
+        return
+    beep("error")
+    if shutil.which("wl-copy"):
+        subprocess.run(["wl-copy", "--", text], check=False)
+        log("TYPING FAILED - text placed on clipboard instead "
+            "(paste with Ctrl+Shift+V)")
+    else:
+        log(f"TYPING FAILED and no clipboard tool: lost {len(text)} chars")
+
+
+def press(specs: list) -> None:
+    if specs:
+        ydotool("key", *specs)
+
+
+def backspace(n: int) -> None:
+    while n > 0:
+        batch = min(n, 60)
+        press(["14:1", "14:0"] * batch)
+        n -= batch
+
+
+# --------------------------------------------------------------------------
+# Virtual keyboard
+# --------------------------------------------------------------------------
+
+class Clone:
+    def __init__(self):
+        self.fd = os.open("/dev/uinput", os.O_WRONLY | os.O_NONBLOCK)
+        fcntl.ioctl(self.fd, UI_SET_EVBIT, EV_KEY)
+        fcntl.ioctl(self.fd, UI_SET_EVBIT, EV_MSC)
+        for code in range(1, 256):
+            fcntl.ioctl(self.fd, UI_SET_KEYBIT, code)
+        fcntl.ioctl(self.fd, UI_DEV_SETUP, struct.pack(
+            "<HHHH80sI", 0x06, 0x1d6b, 0x0001, 1, CLONE_NAME.encode(), 0))
+        fcntl.ioctl(self.fd, UI_DEV_CREATE)
+        time.sleep(0.5)
+        log("uinput clone created")
+
+    def emit(self, events, syn=True) -> None:
+        buf = b"".join(INPUT_EVENT.pack(0, 0, t, c, v) for t, c, v in events)
+        if syn:
+            buf += INPUT_EVENT.pack(0, 0, EV_SYN, 0, 0)
+        try:
+            os.write(self.fd, buf)
+        except OSError as exc:
+            log(f"clone write failed: {exc}")
+
+
+def device_name(fd: int) -> str:
+    buf = bytearray(256)
+    try:
+        fcntl.ioctl(fd, EVIOCGNAME, buf)
+    except OSError:
+        return ""
+    return buf.split(b"\x00", 1)[0].decode(errors="replace")
+
+
+def is_keyboard(fd: int) -> bool:
+    bits = bytearray(96)
+    try:
+        fcntl.ioctl(fd, EVIOCGBIT_EV_KEY, bits)
+    except OSError:
+        return False
+    return all(bits[k >> 3] & (1 << (k & 7)) for k in (KEY_LIVE, 30))
+
+
+def find_keyboards(already: set) -> dict:
+    found = {}
+    only = os.environ.get("VOXKEY_ONLY_NAME")
+    for path in sorted(glob.glob("/dev/input/event*")):
+        if path in already:
+            continue
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+        except OSError:
+            continue
+        name = device_name(fd)
+        if ("ydotool" in name.lower() or CLONE_NAME in name
+                or (only and only not in name) or not is_keyboard(fd)):
+            os.close(fd)
+            continue
+        found[fd] = (path, name)
+    return found
+
+
+# --------------------------------------------------------------------------
+# Push-to-talk
+# --------------------------------------------------------------------------
+
+class PTT(threading.Thread):
+    daemon = True
+
+    def __init__(self, transcriber: Transcriber):
+        super().__init__(name="ptt")
+        self.ts = transcriber
+        self.pressed = set()
+        self.kbds = {}
+        self.trigger = None               # which key is currently held
+        self.active = False
+        self.want_clip = False
+        self.beat = time.monotonic()
+
+    def _watchdog(self) -> None:
+        while True:
+            time.sleep(2)
+            if time.monotonic() - self.beat > 8:
+                log("WATCHDOG: forward loop stalled; exiting to free "
+                    "keyboards")
+                os._exit(1)
+
+    # -- one dictation session ---------------------------------------------
+
+    def _dictate(self, cleanup_mode: bool) -> None:
+        beep("start")
+        set_state("listening")
+        try:
+            rec = subprocess.Popen(
+                ["pw-record", "--rate", str(RATE), "--channels", "1",
+                 "--format", "s16", "-"],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        except OSError as exc:
+            beep("error")
+            set_state("error")
+            log(f"MICROPHONE UNAVAILABLE: cannot start pw-record ({exc})")
+            return
+        frames_read = 0
+        q = queue.Queue()
+        typed = []                        # chars typed per phrase, for undo
+        texts = []
+        # Shared with the streaming thread: the phrase being spoken right
+        # now, plus the agreement state for it. gen invalidates a hypothesis
+        # that lands after its phrase already ended.
+        live = {"buf": None, "gen": 0, "agree": LocalAgreement(),
+                "lock": threading.Lock()}
+        worker = threading.Thread(
+            target=self._consume,
+            args=(q, texts, typed, cleanup_mode, live), daemon=True)
+        worker.start()
+        streaming = STREAM and not cleanup_mode
+        if streaming:
+            threading.Thread(target=self._stream_worker,
+                             args=(live,), daemon=True).start()
+
+        pre, chunk = [], array.array("h")
+        speech_ms = silence_ms = 0
+        started = time.monotonic()
+        checked = False
+        try:
+            while self.active:
+                data = rec.stdout.read(FRAME_SAMPLES * 2)
+                if not data or len(data) < FRAME_SAMPLES * 2:
+                    # Short read while the key is still held means the
+                    # recorder died (mic unplugged, PipeWire restart), not a
+                    # normal end of hold. Silence here is the failure mode
+                    # that looks exactly like "nothing I say works".
+                    if self.active:
+                        beep("error")
+                        set_state("error")
+                        log("MICROPHONE LOST mid-phrase: pw-record ended "
+                            f"after {frames_read * 30}ms of audio")
+                    break
+                frames_read += 1
+                if not checked:
+                    checked = True
+                    if data[:4] == b"RIFF":
+                        data = data[44:] + rec.stdout.read(44)
+                frame = array.array("h", data)
+                diff_rms = (sum((frame[i] - frame[i - 1]) ** 2
+                                for i in range(1, len(frame)))
+                            / len(frame)) ** 0.5
+                voiced = diff_rms > DIFF_THRESH
+
+                if not chunk and not voiced:
+                    pre.append(frame)
+                    if len(pre) > PRE_ROLL_FRAMES:
+                        pre.pop(0)
+                    continue
+                if not chunk:
+                    for f in pre:
+                        chunk.extend(f)
+                    pre = []
+                chunk.extend(frame)
+                if voiced:
+                    speech_ms += 30
+                    silence_ms = 0
+                else:
+                    silence_ms += 30
+                if streaming:
+                    with live["lock"]:
+                        live["buf"] = chunk
+                if ((silence_ms >= SILENCE_MS and speech_ms >= MIN_SPEECH_MS)
+                        or len(chunk) >= RATE * MAX_CHUNK_S):
+                    q.put(chunk)
+                    chunk = array.array("h")
+                    speech_ms = silence_ms = 0
+                    if streaming:
+                        with live["lock"]:
+                            live["buf"] = None
+                if time.monotonic() - started > MAX_HOLD_S:
+                    log("max hold reached")
+                    break
+        finally:
+            try:
+                rec.send_signal(signal.SIGINT)
+                rec.wait(timeout=2)
+            except Exception:
+                rec.kill()
+        if streaming:
+            with live["lock"]:
+                live["buf"] = None
+                live["gen"] += 1000       # retire the streaming thread
+        if speech_ms >= MIN_SPEECH_MS:
+            q.put(chunk)
+        q.put(None)
+        beep("stop")
+        if frames_read == 0:
+            beep("error")
+            set_state("error")
+            log("MICROPHONE PRODUCED NO AUDIO: check the input device "
+                "(wpctl status) and that voxkey may record")
+        worker.join(timeout=90)
+
+        whole = " ".join(t for t in texts if t).strip()
+        if cleanup_mode and whole:
+            beep("think")
+            set_state("thinking")
+            t0 = time.time()
+            polished = ai_cleanup(whole, self.ts.vocab)
+            beep("done")
+            log(f"cleanup {len(whole)} -> {len(polished)} chars "
+                f"in {time.time()-t0:.1f}s")
+            type_out(polished + " ")
+            whole = polished
+        if whole and self.want_clip and shutil.which("wl-copy"):
+            subprocess.run(["wl-copy", "--", whole], check=False)
+            log("copied to clipboard (Shift was held)")
+        # Leave an error state visible; otherwise go quiet.
+        if _read_state() != "error":
+            set_state("idle")
+
+    def _stream_worker(self, live: dict) -> None:
+        """While one phrase runs long, transcribe it repeatedly and type the
+        words two consecutive hypotheses agree on (streaming.LocalAgreement).
+
+        Only long phrases: a short one is already typed ~1.2 s after the
+        pause, and a streaming pass costs more than that. The audio handed to
+        each pass is bounded by MAX_CHUNK_S, which is what keeps this below
+        realtime on CPU."""
+        while True:
+            time.sleep(STREAM_INTERVAL_S)
+            with live["lock"]:
+                buf, gen = live["buf"], live["gen"]
+                agree = live["agree"]
+            if gen >= 1000:
+                return                       # hold finished
+            if buf is None or len(buf) < RATE * STREAM_AFTER_S:
+                continue
+            snapshot = array.array("h", buf)  # copy: the writer keeps growing
+            t0 = time.time()
+            try:
+                hyp = self.ts.interim(snapshot)
+            except Exception as exc:          # noqa: BLE001
+                log(f"stream pass failed: {type(exc).__name__}")
+                continue
+            with live["lock"]:
+                if live["gen"] != gen or live["buf"] is None:
+                    continue                  # phrase ended mid-pass
+                words = agree.feed(cmds.tidy(hyp).split())
+            if words:
+                out = " ".join(words) + " "
+                type_out(out)
+                live["typed_chars"] = live.get("typed_chars", 0) + len(out)
+                log(f"stream +{len(words)}w ({time.time()-t0:.1f}s)"
+                    + (f": {' '.join(words)}" if LOG_TRANSCRIPTS else ""))
+
+    def _consume(self, q: queue.Queue, texts: list, typed: list,
+                 cleanup_mode: bool, live: dict = None) -> None:
+        """Transcribe each phrase; in live mode also act on it immediately."""
+        while True:
+            chunk = q.get()
+            if chunk is None:
+                return
+            t0 = time.time()
+            raw = self.ts.from_pcm(chunk)
+            text = cmds.tidy(raw)
+            # What the user dictated is private by default: log only shape
+            # and timing unless log.transcripts is explicitly turned on.
+            detail = repr(text) if LOG_TRANSCRIPTS else f"{len(text)} chars"
+            log(f"phrase {len(chunk)/RATE:.1f}s -> {detail} "
+                f"({time.time()-t0:.2f}s)")
+            if not text:
+                continue
+            beep("phrase")
+            if cleanup_mode:
+                texts.append(text)
+                continue
+
+            # Words the streamer already typed for this phrase must not be
+            # repeated: finalize() returns only the remainder. A phrase that
+            # never streamed has an empty agreement, so this is a no-op.
+            streamed = 0
+            if live is not None:
+                with live["lock"]:
+                    agree = live["agree"]
+                    if agree.committed:
+                        streamed = live.get("typed_chars", 0)
+                        remainder = agree.finalize(text.split())
+                        text_to_type = " ".join(remainder)
+                    else:
+                        text_to_type = text
+                    live["agree"] = LocalAgreement()
+                    live["typed_chars"] = 0
+                    live["gen"] += 1
+                if streamed:
+                    texts.append(text)
+                    if text_to_type:
+                        out = text_to_type + " "
+                        type_out(out)
+                        typed.append(streamed + len(out))
+                    else:
+                        typed.append(streamed)
+                    continue
+
+            action = cmds.match_command(text)
+            if action is None:
+                out = text + " "
+                type_out(out)
+                typed.append(len(out))
+                texts.append(text)
+                continue
+            kind, payload = action
+            if kind == "key":
+                press(payload)
+                typed.append(0)
+            elif kind == "text":
+                # Punctuation attaches to the previous word: drop the space
+                # the last phrase left behind, then re-add one.
+                if typed and typed[-1]:
+                    backspace(1)
+                    typed[-1] -= 1
+                type_out(payload + " ")
+                typed.append(len(payload) + 1)
+                if texts:
+                    texts[-1] += payload
+            elif kind == "scratch":
+                for _ in range(payload):
+                    while typed and typed[-1] == 0:
+                        typed.pop()
+                    if typed:
+                        backspace(typed.pop())
+                    if texts:
+                        texts.pop()
+            log(f"command: {text!r} -> {kind}")
+
+    # -- proxy --------------------------------------------------------------
+
+    def _grab(self, fd: int) -> bool:
+        try:
+            fcntl.ioctl(fd, EVIOCGRAB, 1)
+            return True
+        except OSError as exc:
+            log(f"grab failed: {exc}")
+            return False
+
+    def run(self) -> None:
+        try:
+            self.clone = Clone()
+        except OSError as exc:
+            log(f"PTT disabled: cannot create uinput device ({exc})")
+            return
+        threading.Thread(target=self._watchdog, daemon=True).start()
+        log(f"keys: live={KEY_LIVE} cleanup={KEY_CLEAN} "
+            f"(+Shift = also copy to clipboard)")
+
+        last_scan = 0.0
+        while True:
+            now = time.monotonic()
+            self.beat = now
+            if now - last_scan > 10:
+                last_scan = now
+                for fd, (path, name) in find_keyboards(
+                        {p for p, _ in self.kbds.values()}).items():
+                    if self._grab(fd):
+                        self.kbds[fd] = (path, name)
+                        log(f"proxying keyboard: {name} ({path})")
+                    else:
+                        os.close(fd)
+            if not self.kbds:
+                time.sleep(1)
+                continue
+            r, _, _ = select.select(list(self.kbds), [], [], 1.0)
+            for fd in r:
+                try:
+                    buf = os.read(fd, INPUT_EVENT.size * 64)
+                except OSError:
+                    path, name = self.kbds.pop(fd, ("?", "?"))
+                    os.close(fd)
+                    log(f"keyboard gone: {name} ({path})")
+                    continue
+                for off in range(0, len(buf) - INPUT_EVENT.size + 1,
+                                 INPUT_EVENT.size):
+                    _s, _u, etype, code, value = INPUT_EVENT.unpack_from(
+                        buf, off)
+                    self._handle(etype, code, value)
+
+    def _handle(self, etype: int, code: int, value: int) -> None:
+        if etype == EV_KEY:
+            if value == 1:
+                self.pressed.add(code)
+            elif value == 0:
+                self.pressed.discard(code)
+
+            if code in (KEY_LIVE, KEY_CLEAN):
+                # Trigger keys never reach the compositor, pressed or
+                # released, so there is nothing to leak or leave stuck.
+                if value == 1 and self.trigger is None:
+                    self.trigger = code
+                    self.active = True
+                    self.want_clip = any(s in self.pressed
+                                         for s in SHIFT_CODES)
+                    mode = "cleanup" if code == KEY_CLEAN else "live"
+                    log(f"hold start ({mode})")
+                    threading.Thread(
+                        target=self._dictate,
+                        args=(code == KEY_CLEAN,), daemon=True).start()
+                elif value == 0 and self.trigger == code:
+                    self.trigger = None
+                    self.active = False
+                    log("hold end")
+                return
+
+            if self.trigger is not None:
+                # Shift during a hold asks for the clipboard copy; every
+                # other key is swallowed (you are speaking, not typing).
+                if code in SHIFT_CODES and value == 1:
+                    self.want_clip = True
+                return
+
+        if self.trigger is not None:
+            return
+        if etype == EV_KEY and value == 2:
+            return                        # compositor handles autorepeat
+        self.clone.emit([(etype, code, value)], syn=False)
+
+
+# --------------------------------------------------------------------------
+
+def serve_socket(ts: Transcriber) -> None:
+    if os.path.exists(SOCKET_PATH):
+        os.unlink(SOCKET_PATH)
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(SOCKET_PATH)
+    os.chmod(SOCKET_PATH, 0o600)
+    srv.listen(1)
+    log(f"listening on {SOCKET_PATH}")
+    while True:
+        conn, _ = srv.accept()
+        try:
+            wav = conn.makefile().readline().strip()
+            conn.sendall(ts.from_wav(wav).encode()
+                         if wav and os.path.isfile(wav) else b"")
+        except Exception as exc:                              # noqa: BLE001
+            log(f"socket error: {type(exc).__name__}: {exc}")
+        finally:
+            conn.close()
+
+
+def main() -> None:
+    set_state("idle")            # clear a state left by a killed daemon
+    ts = Transcriber()
+    PTT(ts).start()
+    serve_socket(ts)
+
+
+if __name__ == "__main__":
+    main()

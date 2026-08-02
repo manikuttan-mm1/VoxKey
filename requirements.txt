@@ -1,0 +1,6 @@
+# Runtime dependencies. Pinned to the versions VoxKey is developed against;
+# loosen at your own risk. Everything else in the venv is transitive
+# (ctranslate2, onnxruntime, av, tokenizers, huggingface_hub, ...).
+faster-whisper==1.2.1
+numpy==2.5.1
+PyYAML==6.0.3
