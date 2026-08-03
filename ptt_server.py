@@ -136,16 +136,15 @@ def load_vocabulary() -> list:
 def beep(name: str) -> None:
     if not BEEP:
         return
-    # Chosen by file size as a proxy for length: the per-phrase click fires
-    # constantly, so it must be the shortest sound available. NOTE
-    # dialog-error.oga is a ZERO-BYTE file in this theme, which would have
-    # made every error silent - hence the size check, not just exists().
+    # Only the edges of a dictation make a sound: pressing the key, releasing
+    # it, and anything going wrong. The cues that used to fire mid-flight (one
+    # per transcribed phrase, and one each side of the polish pass) were noise
+    # on top of a top-bar indicator that already shows the same thing.
+    # NOTE dialog-error.oga is a ZERO-BYTE file in this theme, which would
+    # have made every error silent - hence the size check, not just exists().
     path = os.path.join(SOUNDS, {
         "start": "audio-volume-change.oga",
-        "phrase": "dialog-information.oga",
         "stop": "message.oga",
-        "think": "message-new-instant.oga",
-        "done": "complete.oga",
         "error": "dialog-warning.oga",
     }.get(name, "bell.oga"))
     if not os.path.exists(path) or os.path.getsize(path) == 0:
@@ -520,11 +519,13 @@ class PTT(threading.Thread):
 
         whole = " ".join(t for t in texts if t).strip()
         if cleanup_mode and whole:
-            beep("think")
+            # No cue on entering cleanup: the top-bar indicator already turns
+            # blue for exactly this span, and a sound on top of it only fires
+            # when you are about to wait anyway. "done" below still marks the
+            # end, which is the part you cannot see coming.
             set_state("thinking")
             t0 = time.time()
             polished = ai_cleanup(whole, self.ts.vocab)
-            beep("done")
             log(f"cleanup {len(whole)} -> {len(polished)} chars "
                 f"in {time.time()-t0:.1f}s")
             type_out(polished + " ")
@@ -588,7 +589,6 @@ class PTT(threading.Thread):
                 f"({time.time()-t0:.2f}s)")
             if not text:
                 continue
-            beep("phrase")
             if cleanup_mode:
                 texts.append(text)
                 continue
