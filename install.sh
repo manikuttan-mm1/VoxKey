@@ -190,30 +190,67 @@ echo "    venv ready: $("$DEST/venv/bin/python" --version)"
 say "systemd user services"
 install -m 644 "$SRC/voxkey.service" "$UNITS/voxkey.service"
 
-# Some distros ship their own ydotoold unit. If systemd can already see one
-# that is not ours, leave it alone rather than shadowing it.
-if systemctl --user cat ydotoold.service >/dev/null 2>&1 \
-   && [[ ! -f "$UNITS/ydotoold.service" ]]; then
-  echo "    ydotoold.service already provided by your distro; keeping it"
+# Some distros ship their own unit that runs ydotoold, and they do not agree
+# on the name: Debian/Ubuntu call it ydotool.service, others ydotoold.service.
+# Only the exact name ydotoold.service used to be checked here, so on Ubuntu
+# ours was installed alongside the distro's. Both then raced for
+# /run/user/$UID/.ydotool_socket, and the loser exited 2 and restarted every
+# RestartSec forever. Check every known name before installing ours.
+provider=""
+for unit in ydotool.service ydotoold.service; do
+  # A copy we installed on an earlier run is not the distro's.
+  [[ -f "$UNITS/$unit" ]] && continue
+  if systemctl --user cat "$unit" >/dev/null 2>&1; then
+    provider="$unit"
+    break
+  fi
+done
+
+if [[ -n "$provider" ]]; then
+  echo "    ydotoold already provided by $provider; keeping it"
+  # An older VoxKey may have left the duplicate that crash-loops.
+  if [[ -f "$UNITS/ydotoold.service" ]]; then
+    systemctl --user disable --now ydotoold.service >/dev/null 2>&1 || true
+    rm -f "$UNITS/ydotoold.service"
+    echo "    removed our duplicate ydotoold.service"
+  fi
 else
   install -m 644 "$SRC/ydotoold.service" "$UNITS/ydotoold.service"
+  provider="ydotoold.service"
 fi
 
 systemctl --user daemon-reload
-systemctl --user enable --now ydotoold.service \
-  || warn "could not enable ydotoold as a user unit; if your distro runs it
+systemctl --user enable --now "$provider" \
+  || warn "could not enable $provider as a user unit; if your distro runs it
     system-wide that is fine - check: systemctl status ydotoold"
 systemctl --user enable --now voxkey.service
-echo "    enabled: ydotoold, voxkey"
+echo "    enabled: $provider, voxkey"
 
 # --------------------------------------------------------------- extension
 if [[ "${XDG_CURRENT_DESKTOP:-}" == *GNOME* ]]; then
   say "GNOME top-bar indicator"
+
+  # VoxKey was called voice-type before the rename, and that extension watched
+  # $XDG_RUNTIME_DIR/voice-type.state. The daemon now writes voxkey.state, so
+  # leaving the old one enabled is worse than useless: it stays enabled and
+  # invisible, waiting on a file nothing writes, while ours sits switched off.
+  legacy="$HOME/.local/share/gnome-shell/extensions/voice-type@local"
+  if [[ -d "$legacy" ]]; then
+    command -v gnome-extensions >/dev/null \
+      && gnome-extensions disable voice-type@local >/dev/null 2>&1 || true
+    rm -rf "$legacy"
+    echo "    removed the old voice-type@local indicator"
+  fi
+
   mkdir -p "$EXT"
   install -m 644 "$SRC/gnome-extension/"* "$EXT/"
   if command -v gnome-extensions >/dev/null; then
-    gnome-extensions enable voxkey@local 2>/dev/null \
-      || warn "enable it manually: gnome-extensions enable voxkey@local"
+    # A just-copied extension is unknown to the shell until it rescans, so a
+    # first enable can fail on a directory that is in fact perfectly good.
+    if ! gnome-extensions enable voxkey@local 2>/dev/null; then
+      warn "GNOME has not picked the extension up yet. Once you log back in:"
+      warn "    gnome-extensions enable voxkey@local"
+    fi
   fi
   warn "On Wayland the indicator appears only after you log out and back in."
 fi
