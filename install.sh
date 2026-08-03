@@ -5,7 +5,18 @@
 # adding you to the `input` group, and installing a udev rule. Both are
 # explained and confirmed before anything happens, because VoxKey's whole
 # design rests on exclusive access to your keyboards.
+# Usage: ./install.sh [--check]
+#   --check   verify prerequisites and exit without changing anything.
+#             Useful for a tester reporting back before committing to an
+#             install, and for confirming package names on a new distro.
 set -euo pipefail
+
+CHECK_ONLY=false
+case "${1:-}" in
+  --check|-n|--dry-run) CHECK_ONLY=true ;;
+  "") ;;
+  *) echo "usage: $0 [--check]" >&2; exit 2 ;;
+esac
 
 DEST="$HOME/.local/share/voxkey"
 BIN="$HOME/.local/bin"
@@ -30,27 +41,83 @@ if [[ "${XDG_SESSION_TYPE:-}" != "wayland" ]]; then
   warn "Typing via ydotool should still work; clipboard copy (wl-copy) will not."
 fi
 
+# Package names verified against live repositories in August 2026:
+# Debian/Ubuntu with dpkg -S on a running system, Fedora / Arch /
+# openSUSE by querying each distro's repo in a container. Only the
+# pipewire, notify and python rows differ at all. On openSUSE "python3"
+# is not a package name but resolves as a capability (-> python313).
+if   command -v apt-get >/dev/null; then PM=apt;    INSTALL="sudo apt install"
+elif command -v dnf     >/dev/null; then PM=dnf;    INSTALL="sudo dnf install"
+elif command -v pacman  >/dev/null; then PM=pacman; INSTALL="sudo pacman -S"
+elif command -v zypper  >/dev/null; then PM=zypper; INSTALL="sudo zypper install"
+else PM=unknown; INSTALL=""
+fi
+
+pkg() {                       # pkg <logical name> -> this distro's package
+  case "$1:$PM" in
+    ydotool:*)        echo ydotool ;;
+    pipewire:apt)     echo pipewire-bin ;;
+    pipewire:dnf)     echo pipewire-utils ;;
+    pipewire:pacman)  echo pipewire ;;
+    pipewire:zypper)  echo pipewire-tools ;;
+    clipboard:*)      echo wl-clipboard ;;
+    sounds:*)         echo sound-theme-freedesktop ;;
+    notify:apt)       echo libnotify-bin ;;
+    notify:zypper)    echo libnotify-tools ;;
+    notify:*)         echo libnotify ;;
+    venv:apt)         echo python3-venv ;;
+    venv:pacman)      echo python ;;
+    venv:*)           echo python3 ;;
+    *)                echo "$1" ;;
+  esac
+}
+
 missing=()
-for pair in "ydotool:ydotool" "pw-record:pipewire-bin" "pw-play:pipewire-bin"; do
-  cmd=${pair%%:*}; pkg=${pair##*:}
-  command -v "$cmd" >/dev/null || missing+=("$pkg")
-done
-# Optional; each is guarded by shutil.which() at runtime.
-for pair in "wl-copy:wl-clipboard" "notify-send:libnotify-bin"; do
-  cmd=${pair%%:*}; pkg=${pair##*:}
-  command -v "$cmd" >/dev/null || warn "optional '$cmd' missing (apt install $pkg)"
-done
+command -v ydotool   >/dev/null || missing+=("$(pkg ydotool)")
+command -v pw-record >/dev/null || missing+=("$(pkg pipewire)")
+command -v pw-play   >/dev/null || missing+=("$(pkg pipewire)")
+# Test the capability, not the package: Debian splits venv out, Fedora and
+# Arch bundle it, and openSUSE renames it per Python release.
+python3 -c "import venv, ensurepip" 2>/dev/null || missing+=("$(pkg venv)")
+
+# Optional. Each is guarded by shutil.which() at runtime, so a missing one
+# costs a feature, never a crash.
+command -v wl-copy >/dev/null \
+  || warn "optional 'wl-copy' missing -> no clipboard copy ($(pkg clipboard))"
+command -v notify-send >/dev/null \
+  || warn "optional 'notify-send' missing -> no notifications ($(pkg notify))"
 [[ -d /usr/share/sounds/freedesktop/stereo ]] \
-  || warn "optional sound theme missing (apt install sound-theme-freedesktop)"
+  || warn "optional sound theme missing -> no audio cues ($(pkg sounds))"
 
 if ((${#missing[@]})); then
   # shellcheck disable=SC2207
   uniq=($(printf '%s\n' "${missing[@]}" | sort -u))
+  if [[ $PM == unknown ]]; then
+    die "Unrecognised package manager. VoxKey needs these commands on PATH:
+    ydotool ydotoold pw-record pw-play      and Python 3.9+ with venv
+  Optional: wl-copy, notify-send, the freedesktop sound theme."
+  fi
   die "Missing required packages. Run:
-    sudo apt install ${uniq[*]}
-  (Fedora: ydotool pipewire-utils | Arch: ydotool pipewire)"
+    $INSTALL ${uniq[*]}"
 fi
-echo "    required tools present"
+echo "    required tools present (package manager: $PM)"
+
+if $CHECK_ONLY; then
+  say "Check only - nothing was changed"
+  { . /etc/os-release 2>/dev/null || true
+    echo "    distro:  ${PRETTY_NAME:-unknown}"
+    echo "    desktop: ${XDG_CURRENT_DESKTOP:-none}"
+    echo "    session: ${XDG_SESSION_TYPE:-unknown}"
+    echo "    manager: $PM"
+    echo "    input:   $(id -nG | tr ' ' '\n' | grep -qx input \
+                        && echo "in group" || echo "NOT in group - install.sh will offer to add you")"
+    echo "    udev:    $([[ -f "$UDEV" ]] && echo present || echo "missing - install.sh will offer to add it")"
+    echo "    uinput:  $(stat -c '%A %U:%G' /dev/uinput 2>&1)"
+  }
+  echo
+  echo "    Prerequisites satisfied. Run without --check to install."
+  exit 0
+fi
 
 # ------------------------------------------------------------- permissions
 say "Keyboard access"
@@ -121,10 +188,21 @@ echo "    venv ready: $("$DEST/venv/bin/python" --version)"
 
 # ---------------------------------------------------------------- services
 say "systemd user services"
-install -m 644 "$SRC/voxkey.service"   "$UNITS/voxkey.service"
-install -m 644 "$SRC/ydotoold.service" "$UNITS/ydotoold.service"
+install -m 644 "$SRC/voxkey.service" "$UNITS/voxkey.service"
+
+# Some distros ship their own ydotoold unit. If systemd can already see one
+# that is not ours, leave it alone rather than shadowing it.
+if systemctl --user cat ydotoold.service >/dev/null 2>&1 \
+   && [[ ! -f "$UNITS/ydotoold.service" ]]; then
+  echo "    ydotoold.service already provided by your distro; keeping it"
+else
+  install -m 644 "$SRC/ydotoold.service" "$UNITS/ydotoold.service"
+fi
+
 systemctl --user daemon-reload
-systemctl --user enable --now ydotoold.service
+systemctl --user enable --now ydotoold.service \
+  || warn "could not enable ydotoold as a user unit; if your distro runs it
+    system-wide that is fine - check: systemctl status ydotoold"
 systemctl --user enable --now voxkey.service
 echo "    enabled: ydotoold, voxkey"
 

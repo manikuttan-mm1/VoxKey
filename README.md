@@ -1,6 +1,7 @@
 # VoxKey
 
-**Push-to-talk dictation for GNOME Wayland.** Hold a key, speak, and your words
+**Push-to-talk dictation for Linux — including GNOME Wayland, where
+compositor-keybinding tools cannot work.** Hold a key, speak, and your words
 are typed into whatever window has focus — word by word, while you are still
 talking. Speech recognition runs entirely on your machine.
 
@@ -66,39 +67,67 @@ compositor-keybinding tool is the safer architecture.
 
 ## Requirements
 
+**Required** — no desktop environment or compositor is among them. The input
+proxy is pure evdev/uinput, so VoxKey does not care what draws your windows:
+
 | | |
 |---|---|
-| OS | **Linux only** — needs `uinput` and `evdev` (`EVIOCGRAB`) |
-| Session | Wayland + GNOME Shell 45–50. X11 mostly works; clipboard copy does not |
+| OS | **Linux** — needs `uinput` and `evdev` (`EVIOCGRAB`) |
 | Init | systemd (user units) |
-| Audio | PipeWire (`pw-record`, `pw-play`) |
-| Python | 3.9+ |
+| Audio | PipeWire (`pw-record`) |
+| Typing | `ydotool` + `ydotoold` |
+| Python | 3.9+ with `venv` |
 | Disk | ~460 MB for the default model, ~1.5 GB for `distil-medium.en` |
 | RAM | ~1–2 GB while transcribing; CPU-only int8 inference |
+
+**Optional** — each is guarded at runtime, so a missing one costs a feature,
+never a crash:
+
+| Missing | You lose |
+|---|---|
+| Wayland + `wl-clipboard` | Shift-to-copy (X11 has no `wl-copy`) |
+| GNOME Shell 45–50 | the top-bar recording indicator |
+| `sound-theme-freedesktop` | the audio cues — which are the only feedback by design |
+| `libnotify` | desktop notifications |
+| an LLM CLI | the Right Alt polish pass (see below) |
 
 ```bash
 # Debian / Ubuntu
 sudo apt install ydotool pipewire-bin python3-venv \
                  wl-clipboard sound-theme-freedesktop libnotify-bin
+# Fedora
+sudo dnf install ydotool pipewire-utils python3 \
+                 wl-clipboard sound-theme-freedesktop libnotify
+# Arch
+sudo pacman -S   ydotool pipewire python \
+                 wl-clipboard sound-theme-freedesktop libnotify
+# openSUSE
+sudo zypper install ydotool pipewire-tools python3 \
+                 wl-clipboard sound-theme-freedesktop libnotify-tools
 ```
 
-`ydotool` and `pipewire-bin` are required. The other three are optional:
-without `wl-clipboard` you lose Shift-to-copy, without
-`sound-theme-freedesktop` you lose the audio cues (which are the only feedback
-by design), without `libnotify-bin` you lose desktop notifications. Fedora:
-`ydotool pipewire-utils`. Arch: `ydotool pipewire`.
+`install.sh` detects your package manager and prints the right line for you,
+so you do not need to pick from the above by hand. Package names were checked
+against each distro's live repositories; if one has drifted, that is a bug
+worth reporting.
 
 ## Install
 
 ```bash
 git clone https://github.com/manikuttan-mm1/VoxKey.git
 cd VoxKey
-./install.sh
+./install.sh --check     # verify prerequisites, change nothing
+./install.sh             # install
 ```
 
-The installer is idempotent — re-run it after a `git pull`. It checks your
-platform, explains and confirms the `input` group change, creates a venv,
-installs both systemd units, and enables the GNOME indicator.
+`--check` reports your distro, session, package manager and permission state
+and exits without touching anything — run it first, especially if you are
+reporting a problem.
+
+The installer is idempotent — re-run it after a `git pull`. It detects your
+package manager (apt / dnf / pacman / zypper), explains and confirms the
+`input` group change, creates a venv, installs the systemd units, and enables
+the GNOME indicator if you are on GNOME.
 
 **Log out and back in** afterwards if it added you to the `input` group.
 
@@ -230,6 +259,9 @@ duplication, correct reconstruction) are all covered. Please keep them green.
 
 - **macOS and Windows.** The design is built on Linux evdev/uinput ioctls.
   This is not portable; it is a rewrite. Use another tool.
+- **Sandboxed packaging (Flatpak, Snap).** Both exist to forbid exactly what
+  VoxKey needs: raw `/dev/uinput` access, exclusive grabs on
+  `/dev/input/event*`, and systemd user units. No permissions flag gets there.
 - **A cloud service.** Local inference is the point.
 - **Developer-specific features.** VoxKey types into whatever window has
   focus. Nothing in it is code-aware.
