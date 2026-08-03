@@ -141,11 +141,11 @@ id -nG | tr ' ' '\n' | grep -qx input || need_group=true
 [[ -f "$UDEV" ]] || need_udev=true
 
 if $need_group || $need_udev; then
-  $need_group && echo "    TODO: add $USER to group 'input'"
+  $need_group && echo "    TODO: add $(id -un) to group 'input'"
   $need_udev  && echo "    TODO: install $UDEV"
   read -rp "    Proceed with sudo for the above? [y/N] " ans
   [[ "${ans,,}" == y* ]] || die "Declined. Nothing has been changed."
-  $need_group && sudo usermod -aG input "$USER"
+  $need_group && sudo usermod -aG input "$(id -un)"
   if $need_udev; then
     echo 'KERNEL=="uinput", GROUP="input", MODE="0660", OPTIONS+="static_node=uinput"' \
       | sudo tee "$UDEV" >/dev/null
@@ -214,17 +214,26 @@ if [[ -n "$provider" ]]; then
     rm -f "$UNITS/ydotoold.service"
     echo "    removed our duplicate ydotoold.service"
   fi
+elif ! command -v ydotoold >/dev/null; then
+  # Ubuntu 24.04's ydotool is 0.1.8, which ships NO ydotoold at all (verified:
+  # dpkg -L ydotool lists only /usr/bin/ydotool) and drives /dev/uinput
+  # directly. Installing our unit there enables a service whose ExecStart does
+  # not exist, so it sits permanently failed for no reason.
+  echo "    no ydotoold on this system; ydotool types directly, no daemon needed"
+  provider=""
 else
   install -m 644 "$SRC/ydotoold.service" "$UNITS/ydotoold.service"
   provider="ydotoold.service"
 fi
 
 systemctl --user daemon-reload
-systemctl --user enable --now "$provider" \
-  || warn "could not enable $provider as a user unit; if your distro runs it
+if [[ -n "$provider" ]]; then
+  systemctl --user enable --now "$provider" \
+    || warn "could not enable $provider as a user unit; if your distro runs it
     system-wide that is fine - check: systemctl status ydotoold"
+fi
 systemctl --user enable --now voxkey.service
-echo "    enabled: $provider, voxkey"
+echo "    enabled: ${provider:+$provider, }voxkey"
 
 # --------------------------------------------------------------- extension
 if [[ "${XDG_CURRENT_DESKTOP:-}" == *GNOME* ]]; then

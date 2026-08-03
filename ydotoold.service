@@ -1,6 +1,10 @@
 [Unit]
 Description=ydotool daemon (virtual keyboard used by VoxKey to type)
 Documentation=man:ydotoold(8)
+# ydotool 0.1.x (Ubuntu 24.04) ships no ydotoold and types to /dev/uinput
+# directly. install.sh will not install this unit there, but a leftover copy
+# from an earlier version would otherwise sit permanently failed.
+ConditionFileIsExecutable=/usr/bin/ydotoold
 
 [Service]
 Type=simple
