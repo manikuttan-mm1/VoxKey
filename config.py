@@ -42,6 +42,7 @@ DEFAULTS = {
     "streaming.interval_s": 0.6,
     "streaming.model": "base.en",
     "streaming.threads": 2,
+    "streaming.idle_unload_s": 900,
     "cleanup.command": "claude -p --model {model}",
     "cleanup.model": "haiku",
     "cleanup.timeout_s": 25,
@@ -63,6 +64,7 @@ ENV = {
     "streaming.interval_s": "VOXKEY_STREAM_INTERVAL",
     "streaming.model": "VOXKEY_STREAM_MODEL",
     "streaming.threads": "VOXKEY_STREAM_THREADS",
+    "streaming.idle_unload_s": "VOXKEY_STREAM_IDLE_UNLOAD",
     "cleanup.command": "VOXKEY_CLEANUP_COMMAND",
     "cleanup.model": "VOXKEY_CLEANUP_MODEL",
     "cleanup.timeout_s": "VOXKEY_CLEANUP_TIMEOUT",
@@ -100,6 +102,7 @@ streaming:                   # type words while you are still speaking
   interval_s: 0.6
   model: base.en             # interim guesses; final text uses `model` above
   threads: 2                 # keep low so it cannot starve the final pass
+  idle_unload_s: 900         # unload the interim model after this long unused
 
 cleanup:                     # OPTIONAL. Without it, voxkey is fully offline.
   command: claude -p --model {model}

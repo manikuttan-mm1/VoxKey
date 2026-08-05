@@ -92,6 +92,7 @@ STREAM_AFTER_S = CFG["streaming.after_s"]
 STREAM_INTERVAL_S = CFG["streaming.interval_s"]
 STREAM_MODEL_NAME = CFG["streaming.model"]
 STREAM_THREADS = CFG["streaming.threads"]
+STREAM_IDLE_UNLOAD_S = CFG["streaming.idle_unload_s"]
 
 EV_SYN, EV_KEY, EV_MSC = 0, 1, 4
 EVIOCGRAB = 0x40044590
@@ -171,6 +172,8 @@ class Transcriber:
         self.lock = threading.Lock()
         self.stream_lock = threading.Lock()
         self._stream_model = None
+        self._stream_last_used = None
+        threading.Thread(target=self._stream_janitor, daemon=True).start()
         log("model loaded")
 
     def stream_model(self):
@@ -188,7 +191,23 @@ class Transcriber:
                     cpu_threads=STREAM_THREADS)
                 log(f"stream model {STREAM_MODEL_NAME} ready "
                     f"in {time.time()-t0:.0f}s")
+            self._stream_last_used = time.monotonic()
             return self._stream_model
+
+    def _stream_janitor(self) -> None:
+        """Release the interim model after a long idle stretch: it is dead
+        weight in RAM between long-phrase dictation sessions, and reloads
+        transparently (a few seconds, same as the first load) next time one
+        happens."""
+        while True:
+            time.sleep(60)
+            with self.stream_lock:
+                if (self._stream_model is not None
+                        and time.monotonic() - self._stream_last_used
+                        > STREAM_IDLE_UNLOAD_S):
+                    self._stream_model = None
+                    log(f"stream model unloaded after "
+                        f"{STREAM_IDLE_UNLOAD_S}s idle")
 
     def interim(self, pcm: array.array) -> str:
         """One streaming hypothesis: fast model, greedy, no VAD trimming."""

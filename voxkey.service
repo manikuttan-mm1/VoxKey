@@ -9,6 +9,12 @@ After=ydotoold.service
 
 [Service]
 Type=simple
+# glibc's per-thread malloc arenas fragment badly under CTranslate2's
+# multi-threaded int8 inference (observed: ~1.7GB RSS for two small int8
+# models). jemalloc's decay-based purging handles that churn far more
+# efficiently, with no change to transcription behavior.
+Environment=LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libjemalloc.so.2
+Environment=MALLOC_CONF=background_thread:true,dirty_decay_ms:5000,muzzy_decay_ms:5000
 ExecStart=%h/.local/share/voxkey/venv/bin/python %h/.local/share/voxkey/ptt_server.py
 Restart=on-failure
 RestartSec=2
