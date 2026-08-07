@@ -222,9 +222,16 @@ class Transcriber:
         return " ".join(s.text.strip() for s in segments).strip()
 
     def _run(self, audio) -> str:
+        # vad_filter=False: the app-level VAD above already decided this
+        # chunk is speech before it got here. Whisper's own Silero VAD was
+        # stricter and would sometimes overrule that and discard the chunk
+        # entirely - a soft or short phrase transcribed as silence. Risk
+        # traded the other way: with no VAD at all, a chunk that really is
+        # just noise can make Whisper hallucinate filler text instead of
+        # returning empty.
         with self.lock:
             segments, _ = self.model.transcribe(
-                audio, beam_size=2, vad_filter=True,
+                audio, beam_size=2, vad_filter=False,
                 condition_on_previous_text=False,
                 hotwords=self.hotwords)
             return " ".join(s.text.strip() for s in segments).strip()
