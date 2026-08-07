@@ -261,7 +261,13 @@ if [[ "${XDG_CURRENT_DESKTOP:-}" == *GNOME* ]]; then
       warn "    gnome-extensions enable voxkey@local"
     fi
   fi
-  warn "On Wayland the indicator appears only after you log out and back in."
+  warn "On Wayland the indicator appears only after you log out and back in.
+    Until then, voxkey also can't confirm which window is focused, so it
+    will transcribe and copy to the clipboard instead of typing directly."
+else
+  warn "Not a GNOME session: voxkey has no way to confirm which window is
+    focused when it types, so as a safety measure it will transcribe and
+    copy every dictation to the clipboard instead of typing it directly."
 fi
 
 # ------------------------------------------------------------------- done

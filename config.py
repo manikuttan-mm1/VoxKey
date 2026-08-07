@@ -47,6 +47,7 @@ DEFAULTS = {
     "cleanup.model": "haiku",
     "cleanup.timeout_s": 25,
     "log.transcripts": False,
+    "window_guard.dbus_timeout_ms": 300,
 }
 
 # Config key -> the environment variable that overrides it.
@@ -69,6 +70,7 @@ ENV = {
     "cleanup.model": "VOXKEY_CLEANUP_MODEL",
     "cleanup.timeout_s": "VOXKEY_CLEANUP_TIMEOUT",
     "log.transcripts": "VOXKEY_LOG_TRANSCRIPTS",
+    "window_guard.dbus_timeout_ms": "VOXKEY_WINDOW_GUARD_TIMEOUT_MS",
 }
 
 TEMPLATE = """\
@@ -116,6 +118,13 @@ cleanup:                     # OPTIONAL. Without it, voxkey is fully offline.
 
 log:
   transcripts: false         # true logs what you dictate to journald
+
+window_guard:                 # never type into a window you didn't dictate
+                               # into; requires the GNOME extension
+  dbus_timeout_ms: 300         # max wait for the extension to confirm the
+                               # focused window before an insertion is
+                               # blocked and the transcript goes to the
+                               # clipboard instead
 """
 
 

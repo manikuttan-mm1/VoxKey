@@ -45,6 +45,7 @@ import fcntl
 import glob
 import os
 import queue
+import re
 import select
 import shlex
 import shutil
@@ -86,6 +87,7 @@ MAX_HOLD_S = 180
 BEEP = CFG["sounds"]
 VOLUME = CFG["volume"]
 KEY_DELAY = str(CFG["typing.key_delay_ms"])
+DBUS_TIMEOUT_S = CFG["window_guard.dbus_timeout_ms"] / 1000.0
 
 STREAM = CFG["streaming.enabled"]
 STREAM_AFTER_S = CFG["streaming.after_s"]
@@ -335,6 +337,148 @@ def backspace(n: int) -> None:
         n -= batch
 
 
+_WIN_ID_RE = re.compile(r"^\(\s*uint64\s+(\d+)")
+
+
+def get_focused_window_id() -> "int | None":
+    """Ask the GNOME extension which window is currently focused.
+
+    Returns None on ANY failure: extension not installed, not enabled, the
+    shell itself not running (non-GNOME session), a malformed reply, or a
+    call that didn't finish inside DBUS_TIMEOUT_S. None must never be
+    treated as a match by the caller - see WindowGuard.
+    """
+    try:
+        r = subprocess.run(
+            ["gdbus", "call", "--session",
+             "--dest", "org.gnome.Shell",
+             "--object-path", "/org/gnome/Shell/Extensions/VoxKey",
+             "--method", "org.gnome.Shell.Extensions.VoxKey.GetFocusedWindow"],
+            capture_output=True, text=True, timeout=DBUS_TIMEOUT_S, check=False)
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+    if r.returncode != 0:
+        return None
+    m = _WIN_ID_RE.match(r.stdout.strip())
+    return int(m.group(1)) if m else None
+
+
+def focus_window(window_id: int) -> bool:
+    """Ask the GNOME extension to hand keyboard focus to the origin window
+    (Meta.Window.focus, not .activate - no un-minimize, no raise, no
+    workspace switch), so a transcript blocked by a mismatch can still be
+    delivered where dictation started without visibly yanking the screen
+    to it.
+
+    Returns False on ANY failure - extension unavailable, window closed
+    since, timeout - the caller must treat that as "can't recover" and fall
+    back to preserving the text, never assume the window was reached.
+    """
+    try:
+        r = subprocess.run(
+            ["gdbus", "call", "--session",
+             "--dest", "org.gnome.Shell",
+             "--object-path", "/org/gnome/Shell/Extensions/VoxKey",
+             "--method", "org.gnome.Shell.Extensions.VoxKey.FocusWindow",
+             str(window_id)],
+            capture_output=True, text=True, timeout=DBUS_TIMEOUT_S, check=False)
+    except (subprocess.TimeoutExpired, OSError):
+        return False
+    return r.returncode == 0 and r.stdout.strip() == "(true,)"
+
+
+def _refocus_origin(origin_id: int) -> bool:
+    """Hand focus back to the origin window and confirm it actually took
+    focus before the caller trusts it enough to type into it. A focus
+    request is not a guarantee (e.g. a window on another workspace may not
+    be focusable without a workspace switch we deliberately don't make), so
+    the follow-up GetFocusedWindow check - not the FocusWindow reply - is
+    what the caller must rely on.
+    """
+    if not focus_window(origin_id):
+        log(f"REDIRECT FAILED: FocusWindow({origin_id}) call did not "
+            "succeed (extension unavailable, timeout, or window gone)")
+        return False
+    time.sleep(0.15)
+    now = get_focused_window_id()
+    if now != origin_id:
+        log(f"REDIRECT FAILED: FocusWindow({origin_id}) reported success "
+            f"but focus is now {now}, not the origin")
+        return False
+    return True
+
+
+class WindowGuard:
+    """Gates every insertion for one dictation session behind a live
+    re-check against the window that was focused when the hotkey was
+    pressed. This is what stops a transcript from being typed into the
+    wrong window if focus changes while Whisper (or cleanup) is still
+    processing, or mid-utterance during streaming.
+
+    Sticky: once a mismatch trips, every later insertion in the same
+    session is blocked too, even if focus later returns to the origin
+    window - otherwise a transcript could end up split between the
+    clipboard and the original window with no way to tell which words
+    went where. Text that a blocked type_out() would have typed is kept
+    (blocked_text) so the session can preserve only what never made it to
+    the screen - the caller must not fall back to the whole transcript, or
+    a mismatch partway through a session would duplicate the words that
+    already typed successfully.
+
+    _consume and _stream_worker call the same instance from two different
+    threads at once, so _verify() is lock-protected: without it, a check
+    already in flight on one thread could hand a second thread a stale
+    _last_ok from before the in-flight result lands, silently widening the
+    staleness window below.
+    """
+
+    # Collapses same-phrase call bursts (e.g. the backspace-then-retype at
+    # punctuation) into one D-Bus round trip. This is also a deliberate,
+    # bounded safety trade-off, not just a perf optimization: a focus
+    # change inside this window after the last real check will type
+    # through once before the next check catches it.
+    RECHECK_MIN_INTERVAL_S = 0.2
+
+    def __init__(self, origin_id: "int | None"):
+        self.origin_id = origin_id
+        self.had_mismatch = origin_id is None
+        self.blocked_text = ""
+        self._last_check = 0.0
+        self._last_ok = False
+        self._lock = threading.Lock()
+
+    def _verify(self) -> bool:
+        with self._lock:
+            if self.had_mismatch:
+                return False
+            now = time.monotonic()
+            if now - self._last_check < self.RECHECK_MIN_INTERVAL_S:
+                return self._last_ok
+            current = get_focused_window_id()
+            self._last_check = time.monotonic()
+            ok = current is not None and current == self.origin_id
+            self._last_ok = ok
+            if not ok:
+                self.had_mismatch = True
+                log(f"WINDOW CHANGED: blocking rest of session "
+                    f"(origin={self.origin_id}, now={current})")
+            return ok
+
+    def type_out(self, text: str) -> None:
+        if self._verify():
+            type_out(text)
+        else:
+            self.blocked_text += text
+
+    def press(self, specs: list) -> None:
+        if self._verify():
+            press(specs)
+
+    def backspace(self, n: int) -> None:
+        if self._verify():
+            backspace(n)
+
+
 # --------------------------------------------------------------------------
 # Virtual keyboard
 # --------------------------------------------------------------------------
@@ -427,6 +571,13 @@ class PTT(threading.Thread):
     # -- one dictation session ---------------------------------------------
 
     def _dictate(self, cleanup_mode: bool) -> None:
+        # Captured before anything else so the origin window is the one
+        # focused at hold-start, not wherever focus has drifted to by the
+        # time transcription finishes. Done here rather than in _handle:
+        # _handle runs in the shared keyboard-forwarding loop, and blocking
+        # it on a D-Bus round trip would stall every keystroke on the
+        # system, not just this one.
+        guard = WindowGuard(get_focused_window_id())
         beep("start")
         set_state("listening")
         try:
@@ -450,12 +601,12 @@ class PTT(threading.Thread):
                 "lock": threading.Lock()}
         worker = threading.Thread(
             target=self._consume,
-            args=(q, texts, typed, cleanup_mode, live), daemon=True)
+            args=(q, texts, typed, cleanup_mode, live, guard), daemon=True)
         worker.start()
         streaming = STREAM and not cleanup_mode
         if streaming:
             threading.Thread(target=self._stream_worker,
-                             args=(live,), daemon=True).start()
+                             args=(live, guard), daemon=True).start()
 
         pre, chunk = [], array.array("h")
         speech_ms = silence_ms = 0
@@ -547,16 +698,43 @@ class PTT(threading.Thread):
             polished = ai_cleanup(whole, self.ts.vocab)
             log(f"cleanup {len(whole)} -> {len(polished)} chars "
                 f"in {time.time()-t0:.1f}s")
-            type_out(polished + " ")
+            guard.type_out(polished + " ")
             whole = polished
-        if whole and self.want_clip and shutil.which("wl-copy"):
-            subprocess.run(["wl-copy", "--", whole], check=False)
-            log("copied to clipboard (Shift was held)")
-        # Leave an error state visible; otherwise go quiet.
-        if _read_state() != "error":
-            set_state("idle")
+        if guard.had_mismatch:
+            # Only the words that never made it to the screen: whole/texts
+            # cover the full session, but a mismatch partway through would
+            # duplicate whatever already typed successfully if copied here.
+            preserved = guard.blocked_text.strip()
+            if not preserved:
+                log("DICTATION CANCELLED: window changed before anything "
+                    "was typed")
+                set_state("cancelled")
+            elif (guard.origin_id is not None
+                    and _refocus_origin(guard.origin_id)):
+                type_out(guard.blocked_text)
+                log(f"DICTATION REDIRECTED: window had changed; "
+                    f"{len(preserved)} chars typed into the original "
+                    "window instead of the one that had focus")
+                set_state("restored")
+            elif shutil.which("wl-copy"):
+                subprocess.run(["wl-copy", "--", preserved], check=False)
+                log(f"DICTATION CANCELLED: original window unreachable; "
+                    f"{len(preserved)} chars copied to clipboard instead "
+                    "of typed")
+                set_state("cancelled")
+            else:
+                log("DICTATION CANCELLED: original window unreachable and "
+                    "no clipboard tool found")
+                set_state("cancelled")
+        else:
+            if whole and self.want_clip and shutil.which("wl-copy"):
+                subprocess.run(["wl-copy", "--", whole], check=False)
+                log("copied to clipboard (Shift was held)")
+            # Leave an error state visible; otherwise go quiet.
+            if _read_state() != "error":
+                set_state("idle")
 
-    def _stream_worker(self, live: dict) -> None:
+    def _stream_worker(self, live: dict, guard: WindowGuard) -> None:
         """While one phrase runs long, transcribe it repeatedly and type the
         words two consecutive hypotheses agree on (streaming.LocalAgreement).
 
@@ -586,13 +764,13 @@ class PTT(threading.Thread):
                 words = agree.feed(cmds.tidy(hyp).split())
             if words:
                 out = " ".join(words) + " "
-                type_out(out)
+                guard.type_out(out)
                 live["typed_chars"] = live.get("typed_chars", 0) + len(out)
                 log(f"stream +{len(words)}w ({time.time()-t0:.1f}s)"
                     + (f": {' '.join(words)}" if LOG_TRANSCRIPTS else ""))
 
     def _consume(self, q: queue.Queue, texts: list, typed: list,
-                 cleanup_mode: bool, live: dict = None) -> None:
+                 cleanup_mode: bool, live: dict, guard: WindowGuard) -> None:
         """Transcribe each phrase; in live mode also act on it immediately."""
         while True:
             chunk = q.get()
@@ -632,7 +810,7 @@ class PTT(threading.Thread):
                     texts.append(text)
                     if text_to_type:
                         out = text_to_type + " "
-                        type_out(out)
+                        guard.type_out(out)
                         typed.append(streamed + len(out))
                     else:
                         typed.append(streamed)
@@ -641,21 +819,21 @@ class PTT(threading.Thread):
             action = cmds.match_command(text)
             if action is None:
                 out = text + " "
-                type_out(out)
+                guard.type_out(out)
                 typed.append(len(out))
                 texts.append(text)
                 continue
             kind, payload = action
             if kind == "key":
-                press(payload)
+                guard.press(payload)
                 typed.append(0)
             elif kind == "text":
                 # Punctuation attaches to the previous word: drop the space
                 # the last phrase left behind, then re-add one.
                 if typed and typed[-1]:
-                    backspace(1)
+                    guard.backspace(1)
                     typed[-1] -= 1
-                type_out(payload + " ")
+                guard.type_out(payload + " ")
                 typed.append(len(payload) + 1)
                 if texts:
                     texts[-1] += payload
@@ -664,7 +842,7 @@ class PTT(threading.Thread):
                     while typed and typed[-1] == 0:
                         typed.pop()
                     if typed:
-                        backspace(typed.pop())
+                        guard.backspace(typed.pop())
                     if texts:
                         texts.pop()
             log(f"command: {text!r} -> {kind}")

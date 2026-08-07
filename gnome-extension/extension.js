@@ -31,7 +31,41 @@ const STATES = {
                 style: 'color: #2ec27e;'},
     error:     {icon: 'dialog-warning-symbolic', label: 'Mic problem',
                 style: 'color: #f5c211;'},
+    cancelled: {icon: 'edit-copy-symbolic', label: 'Copied (window changed)',
+                style: 'color: #f66151;'},
+    restored:  {icon: 'input-keyboard-symbolic',
+                label: 'Typed into original window',
+                style: 'color: #f66151;'},
 };
+
+// States that clear themselves rather than sit in the top bar forever.
+// Silent by design (no beep) - self-dismissing instead of demanding a
+// click, since the whole point is not to interrupt whatever you switched
+// to. Long enough to notice, short enough to not linger.
+const SELF_DISMISS_STATES = new Set(['cancelled', 'restored']);
+const NOTICE_DISPLAY_SECONDS = 6;
+
+// Lets the daemon ask "what window is focused right now?" and, when focus
+// moved away mid-dictation, ask to hand keyboard focus back to the original
+// window so the transcript can still land there - the opposite direction
+// from the state file above, so a request/reply D-Bus call fits better:
+// gnome-shell is already a long-lived service on the session bus, and this
+// extension runs inside it, so exporting these methods costs no extra
+// service activation. Window title is deliberately not exposed here: it
+// routinely carries sensitive content, and only the id is ever compared.
+const VoxKeyDBusIface = `
+<node>
+  <interface name="org.gnome.Shell.Extensions.VoxKey">
+    <method name="GetFocusedWindow">
+      <arg type="t" direction="out" name="id"/>
+      <arg type="s" direction="out" name="wm_class"/>
+    </method>
+    <method name="FocusWindow">
+      <arg type="t" direction="in" name="id"/>
+      <arg type="b" direction="out" name="success"/>
+    </method>
+  </interface>
+</node>`;
 
 const Indicator = GObject.registerClass(
 class VoxKeyIndicator extends PanelMenu.Button {
@@ -51,6 +85,10 @@ class VoxKeyIndicator extends PanelMenu.Button {
     }
 
     setState(state) {
+        if (this._cancelTimeoutId) {
+            GLib.source_remove(this._cancelTimeoutId);
+            this._cancelTimeoutId = null;
+        }
         const s = STATES[state];
         if (!s) {
             this.hide();
@@ -61,6 +99,23 @@ class VoxKeyIndicator extends PanelMenu.Button {
         this._label.text = s.label;
         this._label.visible = s.label.length > 0;
         this.show();
+
+        if (SELF_DISMISS_STATES.has(state)) {
+            this._cancelTimeoutId = GLib.timeout_add_seconds(
+                GLib.PRIORITY_DEFAULT, NOTICE_DISPLAY_SECONDS, () => {
+                    this._cancelTimeoutId = null;
+                    this.hide();
+                    return GLib.SOURCE_REMOVE;
+                });
+        }
+    }
+
+    destroy() {
+        if (this._cancelTimeoutId) {
+            GLib.source_remove(this._cancelTimeoutId);
+            this._cancelTimeoutId = null;
+        }
+        super.destroy();
     }
 });
 
@@ -69,6 +124,11 @@ export default class VoxKeyExtension extends Extension {
         this._indicator = new Indicator();
         Main.panel.addToStatusArea('voxkey', this._indicator, 0, 'right');
 
+        this._dbusImpl = Gio.DBusExportedObject.wrapJSObject(
+            VoxKeyDBusIface, this);
+        this._dbusImpl.export(Gio.DBus.session,
+            '/org/gnome/Shell/Extensions/VoxKey');
+
         const dir = GLib.get_user_runtime_dir();
         this._file = Gio.File.new_for_path(`${dir}/voxkey.state`);
         this._monitor = this._file.monitor_file(Gio.FileMonitorFlags.NONE,
@@ -76,6 +136,27 @@ export default class VoxKeyExtension extends Extension {
         this._monitorId = this._monitor.connect('changed',
             () => this._read());
         this._read();
+    }
+
+    GetFocusedWindow() {
+        const win = global.display.focus_window;
+        if (!win)
+            return [0, ''];
+        return [win.get_id(), win.get_wm_class() ?? ''];
+    }
+
+    // focus(), not activate(): activate() also un-minimizes, raises, and
+    // switches workspace - visibly yanking the screen to whatever you were
+    // dictating into. focus() only hands it keyboard input, so the redirect
+    // is invisible unless that window happens to already be on top.
+    FocusWindow(id) {
+        const win = global.get_window_actors()
+            .map(actor => actor.meta_window)
+            .find(w => w.get_id() === id);
+        if (!win)
+            return false;
+        win.focus(global.get_current_time());
+        return true;
     }
 
     _read() {
@@ -96,6 +177,8 @@ export default class VoxKeyExtension extends Extension {
             this._monitor.cancel();
             this._monitor = null;
         }
+        this._dbusImpl?.unexport();
+        this._dbusImpl = null;
         this._indicator?.destroy();
         this._indicator = null;
         this._file = null;
