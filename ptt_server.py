@@ -800,7 +800,13 @@ class PTT(threading.Thread):
             # Words the streamer already typed for this phrase must not be
             # repeated: finalize() returns only the remainder. A phrase that
             # never streamed has an empty agreement, so this is a no-op.
+            # The command check happens on the FULL phrase first, regardless
+            # of streaming: otherwise a command word ("delete", "scratch")
+            # that got typed live as it was recognized would never be seen
+            # as a command once the phrase closes, since by then it already
+            # looks like ordinary streamed text.
             streamed = 0
+            text_to_type = text
             if live is not None:
                 with live["lock"]:
                     agree = live["agree"]
@@ -808,28 +814,29 @@ class PTT(threading.Thread):
                         streamed = live.get("typed_chars", 0)
                         remainder = agree.finalize(text.split())
                         text_to_type = " ".join(remainder)
-                    else:
-                        text_to_type = text
                     live["agree"] = LocalAgreement()
                     live["typed_chars"] = 0
                     live["gen"] += 1
+
+            action = cmds.match_command(text)
+            if action is None:
+                texts.append(text)
                 if streamed:
-                    texts.append(text)
                     if text_to_type:
                         out = text_to_type + " "
                         guard.type_out(out)
                         typed.append(streamed + len(out))
                     else:
                         typed.append(streamed)
-                    continue
-
-            action = cmds.match_command(text)
-            if action is None:
-                out = text + " "
-                guard.type_out(out)
-                typed.append(len(out))
-                texts.append(text)
+                else:
+                    out = text + " "
+                    guard.type_out(out)
+                    typed.append(len(out))
                 continue
+            if streamed:
+                # Undo whatever the streamer already typed for this phrase
+                # before recognizing it as a command instead of dictation.
+                guard.backspace(streamed)
             kind, payload = action
             if kind == "key":
                 guard.press(payload)
