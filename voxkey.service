@@ -15,6 +15,10 @@ Type=simple
 # efficiently, with no change to transcription behavior.
 Environment=LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libjemalloc.so.2
 Environment=MALLOC_CONF=background_thread:true,dirty_decay_ms:5000,muzzy_decay_ms:5000
+# Optional (leading '-'): holds OPENAI_API_KEY for cleanup.command, if set to
+# use chatgpt_cleanup.py. Never put secrets directly in this file - it's
+# tracked in git. Missing file just means that cleanup backend has no key.
+EnvironmentFile=-%h/.config/voxkey/secrets.env
 ExecStart=%h/.local/share/voxkey/venv/bin/python %h/.local/share/voxkey/ptt_server.py
 Restart=on-failure
 RestartSec=2
