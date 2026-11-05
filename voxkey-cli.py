@@ -52,6 +52,15 @@ def status():
     print(f"model:   {cfg['model']}   "
           f"streaming={'on' if cfg['streaming.enabled'] else 'off'}"
           f" ({cfg['streaming.model']} after {cfg['streaming.after_s']}s)")
+    # Config, not what the daemon currently holds - it runs in another process.
+    threads = cfg.get("inference.threads", 0)
+    unload = cfg.get("inference.idle_unload_s", 0)
+    print(f"cpu:     {threads if threads else 'auto'} threads for "
+          f"{cfg['model']}, {cfg['streaming.threads']} for "
+          f"{cfg['streaming.model']}; one inference at a time")
+    memory = f"model released after {unload}s idle" if unload \
+        else "model always resident"
+    print(f"memory:  {memory}")
     print(f"pause:   {cfg['vad.silence_ms']}ms ends a phrase; "
           f"phrases capped at {cfg['vad.max_phrase_s']}s")
     print(f"sounds:  {'on' if cfg['sounds'] else 'off'} "

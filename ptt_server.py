@@ -42,6 +42,7 @@ VOXKEY_ONLY_NAME restricts which keyboards are grabbed, for testing.
 
 import array
 import fcntl
+import gc
 import glob
 import os
 import queue
@@ -64,6 +65,79 @@ CFG = config.load()
 config.write_template()
 
 MODEL_NAME = CFG["model"]
+def performance_cores() -> int:
+    """How many fast cores this CPU has, or 0 if it is not a hybrid part.
+
+    Intel hybrid chips list their P-cores here; homogeneous CPUs have no such
+    file. Format is a cpulist, e.g. "0-3" or "0-3,8-11".
+    """
+    try:
+        with open("/sys/devices/cpu_core/cpus") as f:
+            spec = f.read().strip()
+    except OSError:
+        return 0
+    n = 0
+    for part in spec.split(","):
+        if not part:
+            continue
+        if "-" in part:
+            lo, hi = part.split("-")[:2]
+            n += int(hi) - int(lo) + 1
+        else:
+            n += 1
+    return n
+
+
+def auto_threads(configured: int, cpus: int = None,
+                 fast_cores: int = None) -> int:
+    """Resolve inference.threads: an explicit value wins, 0 means auto.
+
+    Auto is the P-core count on a hybrid CPU, else min(4, cpu_count).
+
+    CTranslate2 splits a layer evenly across its threads and barriers on the
+    slowest one, so a single thread landing on a slow core sets the pace for
+    the whole pass while the fast cores burn CPU waiting at the barrier. This
+    box is a Core Ultra 7 258V: 4 P-cores (capacity 1024) and 4 LP-E cores
+    (capacity 676, no L3). os.cpu_count() says 8, and using 8 - or even 6 - is
+    how you end up waiting on an E-core.
+
+    Measured on that box, small.en int8, real speech, one model per process,
+    randomised order, and - importantly - 10s idle before each timed pass, so
+    the chip is cool. That is the regime push-to-talk actually runs in: a ~1.3s
+    burst after a long gap.
+
+        threads   latency   cpu per phrase
+           2       1.76s       3.88s
+           3       1.39s       4.29s
+           4       1.23s       4.86s     <- auto (= P-core count)
+           5       1.49s       4.94s
+           6       1.46s       5.97s     <- old default (cpu_count-2)
+           8       1.50s       6.82s
+
+    Four beats the old six on both axes: 16% less latency and 19% less CPU. It
+    is not a latency-for-CPU trade. Three is cheaper still (-11% CPU) but 13%
+    slower, outside the 10% band this default is chosen by; set
+    inference.threads: 3 by hand if you would rather have the core back.
+
+    Two measurement traps, both of which produced wrong answers here first:
+    back-to-back passes heat the package until P-cores drop 4.7 -> 4.2 GHz,
+    which inflates latency ~45% and makes 3 threads look best; and building
+    several models in one interpreter cross-charges CPU, because every model
+    keeps its own thread pool whose idle OpenMP workers spin.
+    """
+    if configured > 0:
+        return configured
+    total = cpus or os.cpu_count() or 4
+    fast = performance_cores() if fast_cores is None else fast_cores
+    if fast:
+        return max(1, min(fast, total))
+    # A negative or nonsense value reaches CTranslate2 as cpu_threads and is
+    # not its problem to validate, so clamp here rather than trusting the file.
+    return min(4, max(1, total))
+
+
+MODEL_THREADS = auto_threads(CFG["inference.threads"])
+MODEL_IDLE_UNLOAD_S = CFG["inference.idle_unload_s"]
 RUN_DIR = os.environ.get("XDG_RUNTIME_DIR", "/tmp")
 SOCKET_PATH = os.path.join(RUN_DIR, "voxkey.sock")
 VOCAB_FILE = os.path.expanduser("~/.config/voxkey/vocabulary.txt")
@@ -161,65 +235,172 @@ def beep(name: str) -> None:
 # Transcription
 # --------------------------------------------------------------------------
 
+def load_whisper(name: str, threads: int):
+    """Build one CTranslate2 Whisper model. Split out from Transcriber so the
+    import stays lazy and so tests can substitute a stub instead of pulling
+    460 MB off disk."""
+    from faster_whisper import WhisperModel
+    return WhisperModel(name, device="cpu", compute_type="int8",
+                        cpu_threads=threads)
+
+
 class Transcriber:
-    def __init__(self):
-        from faster_whisper import WhisperModel
+    def __init__(self, loader=None, start_janitor: bool = True):
+        self._load = loader or load_whisper
         self.vocab = load_vocabulary()
-        log(f"loading model {MODEL_NAME} "
-            f"({len(self.vocab)} vocabulary terms) ...")
-        self.model = WhisperModel(
-            MODEL_NAME, device="cpu", compute_type="int8",
-            cpu_threads=max(1, (os.cpu_count() or 4) - 2))
+        # Vocabulary and hotwords have nothing to do with model residency, so
+        # they are built once and survive every unload: _dictate reads
+        # ts.vocab for the cleanup pass whether or not a model is loaded.
         self.hotwords = ", ".join(self.vocab) if self.vocab else None
-        self.lock = threading.Lock()
+        # One inference at a time, whichever model. Each WhisperModel sizes its
+        # own CTranslate2 thread pool, so two running at once ask for more
+        # cores than exist: measured 2x oversubscription (16 runnable threads
+        # on 8 cores) for 14 of 26 seconds, and it slowed the final pass that
+        # the user is actually waiting on. This guard is why streaming.threads
+        # no longer has to be kept artificially low. It also guards the model
+        # reference itself, so the janitor cannot drop a model mid-inference.
+        self.infer_lock = threading.Lock()
         self.stream_lock = threading.Lock()
+        self.model = None
+        self._model_last_used = None
         self._stream_model = None
         self._stream_last_used = None
-        threading.Thread(target=self._stream_janitor, daemon=True).start()
-        log("model loaded")
+        log(f"loading model {MODEL_NAME} "
+            f"({len(self.vocab)} vocabulary terms, "
+            f"{MODEL_THREADS} threads) ...")
+        # Eager on purpose. The installer, the README and voxkey-model all
+        # promise that a first run downloads the model before dictation is
+        # possible, and voxkey-model switches models by restarting the unit -
+        # so startup still blocks here even though the model is now droppable.
+        self.ensure_model()
+        if start_janitor:
+            threading.Thread(target=self._janitor, daemon=True).start()
+
+    def _ensure_locked(self):
+        """Return the main model, loading it if the janitor has dropped it.
+
+        Caller must hold infer_lock - which _run does anyway, so the load is
+        serialised against inference for free and no reentrant lock is needed.
+        """
+        if self.model is None:
+            t0 = time.time()
+            self.model = self._load(MODEL_NAME, MODEL_THREADS)
+            log(f"model {MODEL_NAME} ready in {time.time()-t0:.0f}s")
+        self._model_last_used = time.monotonic()
+        return self.model
+
+    def ensure_model(self):
+        """Load the main model now if it is not resident. Called at startup and
+        again at hold-start, so a reload overlaps the user speaking instead of
+        landing on the transcription they are waiting for."""
+        with self.infer_lock:
+            return self._ensure_locked()
 
     def stream_model(self):
         """Small fast model for interim hypotheses; loaded on first long
         phrase so short-dictation sessions never pay for it."""
         with self.stream_lock:
             if self._stream_model is None:
-                from faster_whisper import WhisperModel
                 t0 = time.time()
-                # Deliberately few threads: interim passes must never
-                # starve the final transcription (observed: 1.5s -> 6.3s
-                # when both grabbed 6 of 8 cores).
-                self._stream_model = WhisperModel(
-                    STREAM_MODEL_NAME, device="cpu", compute_type="int8",
-                    cpu_threads=STREAM_THREADS)
+                # This used to be pinned at 2 threads so interim passes could
+                # not starve the final transcription. infer_lock now makes that
+                # impossible - only one inference runs at a time - so the
+                # interim pass may use the box while it holds the lock, and
+                # here shorter is strictly better: an interim pass blocks the
+                # final pass for exactly its own duration, and a faster pass is
+                # one that gets skipped less often. Measured on real speech
+                # (base.en int8, beam 1, 6s of audio, one model per process,
+                # 3 rounds x 8 reps, medians): 2t 0.49s | 3t 0.42s |
+                # 4t 0.36s | 6t 0.47s. Four is the optimum on this box.
+                self._stream_model = self._load(
+                    STREAM_MODEL_NAME, STREAM_THREADS)
                 log(f"stream model {STREAM_MODEL_NAME} ready "
                     f"in {time.time()-t0:.0f}s")
             self._stream_last_used = time.monotonic()
             return self._stream_model
 
-    def _stream_janitor(self) -> None:
-        """Release the interim model after a long idle stretch: it is dead
-        weight in RAM between long-phrase dictation sessions, and reloads
-        transparently (a few seconds, same as the first load) next time one
-        happens."""
+    def _janitor(self) -> None:
+        """Release models after a long idle stretch: they are dead weight in
+        RAM between dictation sessions, and reload transparently next time one
+        happens. Checks run a minute apart, so idle_unload_s is a floor, not a
+        deadline."""
         while True:
             time.sleep(60)
+            # Never let one bad tick end the loop: a dead janitor unloads
+            # nothing ever again, and would do it silently.
+            try:
+                self._maybe_unload_stream()
+                self._maybe_unload_main()
+            except Exception as exc:                          # noqa: BLE001
+                log(f"janitor tick failed: {type(exc).__name__}: {exc}")
+
+    def _maybe_unload_main(self) -> bool:
+        """Drop the main model if it has gone unused. Measured on this daemon:
+        541 MB resident with it loaded, 117 MB after dropping it and letting
+        jemalloc purge. The reload costs ~1.1 s, which ensure_model() hides
+        behind the hold. Set inference.idle_unload_s to 0 to keep it always."""
+        if MODEL_IDLE_UNLOAD_S <= 0:
+            return False
+        with self.infer_lock:
+            if (self.model is not None
+                    and self._model_last_used is not None
+                    and time.monotonic() - self._model_last_used
+                    > MODEL_IDLE_UNLOAD_S):
+                self.model = None
+                gc.collect()
+                log(f"model unloaded after {MODEL_IDLE_UNLOAD_S}s idle")
+                return True
+        return False
+
+    def _maybe_unload_stream(self) -> bool:
+        """Drop the interim model if it has gone unused. Split out from the
+        loop so tests can drive one decision without waiting a minute.
+
+        Takes infer_lock as well as stream_lock: interim() holds a local
+        reference to the model while transcribing, so clearing the attribute
+        mid-pass would free nothing and quietly defeat the point. If an
+        inference is in flight we simply wait for the next tick.
+        """
+        if not self.infer_lock.acquire(blocking=False):
+            return False
+        try:
             with self.stream_lock:
                 if (self._stream_model is not None
+                        and self._stream_last_used is not None
                         and time.monotonic() - self._stream_last_used
                         > STREAM_IDLE_UNLOAD_S):
                     self._stream_model = None
+                    gc.collect()
                     log(f"stream model unloaded after "
                         f"{STREAM_IDLE_UNLOAD_S}s idle")
+                    return True
+            return False
+        finally:
+            self.infer_lock.release()
 
     def interim(self, pcm: array.array) -> str:
-        """One streaming hypothesis: fast model, greedy, no VAD trimming."""
+        """One streaming hypothesis: fast model, greedy, no VAD trimming.
+
+        Skipped outright while a final pass is running. Interim output is
+        best-effort - a skipped hypothesis costs one commit interval of live
+        typing, and LocalAgreement simply compares the next one against an
+        older tail - whereas the final pass produces the text that gets kept,
+        so it must never queue behind us. Returning "" is what a pass that
+        heard nothing returns too, which is already a no-op upstream.
+        """
         import numpy as np
-        audio = np.asarray(pcm, dtype=np.float32) / 32768.0
         model = self.stream_model()
-        segments, _ = model.transcribe(
-            audio, beam_size=1, vad_filter=False,
-            condition_on_previous_text=False)
-        return " ".join(s.text.strip() for s in segments).strip()
+        if not self.infer_lock.acquire(blocking=False):
+            log("stream pass skipped: final pass in flight")
+            return ""
+        try:
+            audio = np.asarray(pcm, dtype=np.float32) / 32768.0
+            segments, _ = model.transcribe(
+                audio, beam_size=1, vad_filter=False,
+                condition_on_previous_text=False)
+            return " ".join(s.text.strip() for s in segments).strip()
+        finally:
+            self.infer_lock.release()
 
     def _run(self, audio) -> str:
         # vad_filter=False: the app-level VAD above already decided this
@@ -229,8 +410,8 @@ class Transcriber:
         # traded the other way: with no VAD at all, a chunk that really is
         # just noise can make Whisper hallucinate filler text instead of
         # returning empty.
-        with self.lock:
-            segments, _ = self.model.transcribe(
+        with self.infer_lock:
+            segments, _ = self._ensure_locked().transcribe(
                 audio, beam_size=2, vad_filter=False,
                 condition_on_previous_text=False,
                 hotwords=self.hotwords)
@@ -587,6 +768,14 @@ class PTT(threading.Thread):
         guard = WindowGuard(get_focused_window_id())
         beep("start")
         set_state("listening")
+        if MODEL_IDLE_UNLOAD_S > 0:
+            # Start the reload now, while the user is still speaking, rather
+            # than letting it land on the transcription afterwards. It takes
+            # infer_lock, which _consume needs anyway, so the two serialise
+            # with no extra coordination and a normal 1-3s phrase hides most
+            # of the ~2s load. Nothing joins this thread: if the hold ends
+            # first, the load simply finishes into the waiting final pass.
+            threading.Thread(target=self._warm_model, daemon=True).start()
         try:
             rec = subprocess.Popen(
                 ["pw-record", "--rate", str(RATE), "--channels", "1",
@@ -776,6 +965,16 @@ class PTT(threading.Thread):
                 log(f"stream +{len(words)}w ({time.time()-t0:.1f}s)"
                     + (f": {' '.join(words)}" if LOG_TRANSCRIPTS else ""))
 
+    def _warm_model(self) -> None:
+        """Preload for the hold that just started. Failures are logged and
+        dropped: _consume retries the load and is the one that reports to the
+        user, so a bare traceback from this thread would only be noise."""
+        try:
+            self.ts.ensure_model()
+        except Exception as exc:                              # noqa: BLE001
+            log(f"model warm-up failed, will retry on transcribe: "
+                f"{type(exc).__name__}: {exc}")
+
     def _consume(self, q: queue.Queue, texts: list, typed: list,
                  cleanup_mode: bool, live: dict, guard: WindowGuard) -> None:
         """Transcribe each phrase; in live mode also act on it immediately."""
@@ -784,7 +983,21 @@ class PTT(threading.Thread):
             if chunk is None:
                 return
             t0 = time.time()
-            raw = self.ts.from_pcm(chunk)
+            try:
+                raw = self.ts.from_pcm(chunk)
+            except Exception as exc:                          # noqa: BLE001
+                # The model is loaded lazily now, so a load failure (pruned
+                # HF cache, full disk, OOM) surfaces here rather than at
+                # startup. Letting it kill this thread would strand the
+                # dictation silently: join() below returns at once, texts is
+                # empty, and the user hears the ordinary end-of-hold beep with
+                # nothing typed - exactly the "nothing I say works" failure
+                # the rest of this file is loud about. Beep, mark the state,
+                # and keep the loop alive for the next phrase.
+                beep("error")
+                set_state("error")
+                log(f"TRANSCRIPTION FAILED: {type(exc).__name__}: {exc}")
+                continue
             text = cmds.tidy(raw)
             # What the user dictated is private by default: log only shape
             # and timing unless log.transcripts is explicitly turned on.

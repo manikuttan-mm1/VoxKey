@@ -31,6 +31,8 @@ DEFAULTS = {
     "hotkey": "RIGHT_CTRL",
     "cleanup_hotkey": "RIGHT_ALT",
     "model": "small.en",
+    "inference.threads": 0,
+    "inference.idle_unload_s": 900,
     "sounds": True,
     "volume": 0.35,
     "typing.key_delay_ms": 2,
@@ -41,7 +43,7 @@ DEFAULTS = {
     "streaming.after_s": 1.2,
     "streaming.interval_s": 0.6,
     "streaming.model": "base.en",
-    "streaming.threads": 2,
+    "streaming.threads": 4,
     "streaming.idle_unload_s": 900,
     "cleanup.command": "claude -p --model {model}",
     "cleanup.model": "haiku",
@@ -55,6 +57,8 @@ ENV = {
     "hotkey": "VOXKEY_KEY",
     "cleanup_hotkey": "VOXKEY_CLEANUP_KEY",
     "model": "VOXKEY_MODEL",
+    "inference.threads": "VOXKEY_MODEL_THREADS",
+    "inference.idle_unload_s": "VOXKEY_MODEL_IDLE_UNLOAD",
     "sounds": "VOXKEY_BEEP",
     "volume": "VOXKEY_VOLUME",
     "vad.silence_ms": "VOXKEY_SILENCE_MS",
@@ -86,6 +90,17 @@ cleanup_hotkey: RIGHT_ALT    # hold to dictate, then polish with Claude
 
 model: small.en              # small.en accurate ~1.5s | base.en fast ~0.6s
 
+inference:                   # how the model above is run
+  threads: 0                 # 0 = auto: the CPU's fast-core count (4 here), or
+                             # min(4, cores). More is not faster - the old
+                             # cpu_count-2 default was both slower and 19% more
+                             # CPU, because one thread on a slow core paces the
+                             # whole pass. 3 costs 13% latency, saves 11% CPU.
+  idle_unload_s: 900         # release the model after this long unused: 540MB
+                             # -> 120MB idle. Reloads in ~1s, started when you
+                             # press the key so it overlaps you speaking, not
+                             # the transcript you are waiting for. 0 = never
+
 sounds: true                 # audio cues; the only feedback by design
 volume: 0.35
 
@@ -103,7 +118,8 @@ streaming:                   # type words while you are still speaking
   after_s: 1.2               # only for phrases longer than this
   interval_s: 0.6
   model: base.en             # interim guesses; final text uses `model` above
-  threads: 2                 # keep low so it cannot starve the final pass
+  threads: 4                 # safe to raise: only one inference runs at a
+                             # time, so this cannot starve the final pass
   idle_unload_s: 900         # unload the interim model after this long unused
 
 cleanup:                     # OPTIONAL. Without it, voxkey is fully offline.
@@ -185,7 +201,17 @@ def load(path: str = None) -> Config:
             loaded = _flatten(yaml.safe_load(f) or {})
         for k, v in loaded.items():
             if k in values and v is not None:
-                values[k] = _coerce(DEFAULTS[k], v)
+                # Per-key, so one unparseable value costs only that key. It
+                # used to escape to the handler below, which stopped the loop
+                # partway and reported "using defaults" while in fact keeping
+                # every key it had already applied and silently defaulting the
+                # rest - the outcome depending on dict order.
+                try:
+                    values[k] = _coerce(DEFAULTS[k], v)
+                except (TypeError, ValueError):
+                    print(f"config: {k}={v!r} is not a "
+                          f"{type(DEFAULTS[k]).__name__}; using "
+                          f"{DEFAULTS[k]!r}", flush=True)
             elif k not in values:
                 print(f"config: ignoring unknown setting {k!r}", flush=True)
         source = path

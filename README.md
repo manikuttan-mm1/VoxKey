@@ -78,7 +78,8 @@ proxy is pure evdev/uinput, so VoxKey does not care what draws your windows:
 | Typing | `ydotool` + `ydotoold` |
 | Python | 3.9+ with `venv` |
 | Disk | ~460 MB for the default model, ~1.5 GB for `distil-medium.en` |
-| RAM | ~1–2 GB while transcribing; CPU-only int8 inference |
+| RAM | ~540 MB with the model warm, ~120 MB once idle (it is released after 15 min unused and reloads in ~1 s while you speak); peaks ~720 MB mid-phrase |
+| CPU | ~4 cores for ~1.2 s per phrase; only one inference ever runs at a time |
 
 **Optional** — each is guarded at runtime, so a missing one costs a feature,
 never a crash:
@@ -218,7 +219,53 @@ because a YAML typo must never cost you your dictation.
 
 Highlights: `hotkey`, `cleanup_hotkey`, `model`, `vad.silence_ms` (pause that
 ends a phrase), `vad.threshold` (raise it in a noisy room), `streaming.*`,
-`cleanup.*`, `log.transcripts`. Run `voxkey --config` to see what is in effect.
+`inference.*`, `cleanup.*`, `log.transcripts`. Run `voxkey --config` to see
+what is in effect.
+
+### CPU and memory
+
+Only one transcription runs at a time. Interim passes (the words typed while
+you speak) and the final pass share a single lock, and an interim pass that
+finds the lock held **skips its turn** rather than queueing — it costs one
+commit interval of live typing, whereas a delayed final pass costs the text
+you actually keep. Before this, both ran at once and asked for 2× the cores
+the machine has.
+
+`inference.threads: 0` uses the **P-core count** on a hybrid CPU, else
+`min(4, cpu_count)`. CTranslate2 splits each layer evenly and barriers on its
+slowest thread, so one thread landing on an efficiency core paces the whole
+pass while the fast cores idle at the barrier. On the machine this was tuned on
+— a Core Ultra 7 258V, 4 P-cores plus 4 LP-E — `cpu_count` reports 8 and using
+8, or even 6, means waiting on an E-core.
+
+Measured with `small.en` int8, real speech, 6 s phrase, one model per process,
+randomised order, 10 s idle before each timed pass:
+
+| threads | latency | CPU per phrase | |
+|---|---|---|---|
+| 2 | 1.76 s | 3.88 s | |
+| 3 | 1.39 s | 4.29 s | cheapest sensible |
+| **4** | **1.23 s** | **4.86 s** | auto (= P-cores) |
+| 5 | 1.49 s | 4.94 s | |
+| 6 | 1.46 s | 5.97 s | old default |
+| 8 | 1.50 s | 6.82 s | |
+
+Four beats the old `cpu_count - 2` on **both** axes: 16% less latency and 19%
+less CPU. Three is 11% cheaper again but 13% slower — set
+`inference.threads: 3` if you would rather have the core back.
+
+Two traps if you repeat this, both of which gave a wrong answer here first.
+**Cool the chip between passes**: back-to-back runs heat the package until
+P-cores drop 4.7 → 4.2 GHz, which inflates latency ~45% and makes 3 threads
+look like the winner. A push-to-talk phrase is a 1.3 s burst after a long gap,
+so the cool regime is the honest one. And **use one model per process**: every
+CTranslate2 model keeps its own thread pool whose idle OpenMP workers spin, so
+several models in one interpreter cross-charge CPU between them.
+
+`inference.idle_unload_s` releases the model after 15 minutes unused, taking
+the daemon from ~540 MB to ~120 MB. The ~1 s reload starts when you press the
+hotkey, so it overlaps you speaking rather than delaying the transcript. Set
+it to `0` to keep the model resident permanently.
 
 ## Why single non-printing keys only
 
@@ -248,12 +295,18 @@ Whisper model:
 
 ```bash
 python3 -m venv venv && ./venv/bin/pip install -r requirements-dev.txt
-./venv/bin/python -m pytest -q          # 22 tests
+./venv/bin/python -m pytest -q          # 65 tests
 ```
 
 `commands.py` (command matching, tidy rules), `config.py` (precedence,
-coercion, malformed input) and `streaming.py` (LocalAgreement — no
-duplication, correct reconstruction) are all covered. Please keep them green.
+coercion, malformed input), `streaming.py` (LocalAgreement — no duplication,
+correct reconstruction) and `ptt_server.py` (the inference guard, thread
+resolution, model load/unload lifecycle, window guard) are all covered. Please
+keep them green.
+
+`test_transcriber.py` substitutes a stub for `load_whisper`, so the suite never
+loads a real model — keep it that way, or the tests start costing 460 MB and
+several seconds each.
 
 ## Non-goals
 
